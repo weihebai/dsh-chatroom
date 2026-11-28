@@ -55,8 +55,13 @@ function machineKeyOf(member) {
 
 export function promptFactsFor({ room, bot, at }) {
   const visible = room.messages.filter((message) => message.status !== 'error' && message.status !== 'notice')
+  const waiting = visible.filter((message) => (message.mentions ?? []).includes(bot.id)).at(-1)
   const mineAt = visible.map((message) => message.authorId).lastIndexOf(bot.id)
-  const tail = visible.slice(Math.max(0, mineAt + 1)).slice(-6)
+  // 被 @ 的原文在下面单独完整给出；最近对话里去掉它，免得同一段话一份截断、一份完整地重复两次。
+  const tail = visible
+    .slice(Math.max(0, mineAt + 1))
+    .filter((message) => !waiting || message.id !== waiting.id)
+    .slice(-6)
   const transcript = tail
     .map((message, index) => {
       const human = message.authorKind === 'human'
@@ -66,7 +71,8 @@ export function promptFactsFor({ room, bot, at }) {
     })
     .join('\n')
   const mine = visible.filter((message) => message.authorId === bot.id).at(-1)
-  const waiting = visible.filter((message) => (message.mentions ?? []).includes(bot.id)).at(-1)
+  // 用户原文要保全：400 字是历史上为了瘦 prompt 加的硬截断，长任务会被截掉真正的要求。
+  const maxChars = Math.max(1, Number(room.rules.maxChars) || 1200)
   return {
     botName: bot.name,
     // 这个 agent 自己那台机器在 members[].machineKey 里叫什么。执行方拿它当 selfKey：
@@ -75,10 +81,10 @@ export function promptFactsFor({ room, bot, at }) {
     role: bot.role ? String(bot.role).slice(0, 80) : '',
     roomName: room.name,
     topic: room.topic || '',
-    maxChars: room.rules.maxChars,
+    maxChars,
     at,
-    overLimit: Boolean(mine && mine.text.length > room.rules.maxChars),
-    waiting: waiting ? { authorName: waiting.authorName, text: waiting.text.slice(0, 400) } : null,
+    overLimit: Boolean(mine && mine.text.length > maxChars),
+    waiting: waiting ? { id: waiting.id, authorName: waiting.authorName, text: waiting.text.slice(0, maxChars) } : null,
     members: room.members.map((member) => ({
       name: member.name,
       kind: member.kind === 'human' ? 'human' : 'agent',
@@ -90,7 +96,25 @@ export function promptFactsFor({ room, bot, at }) {
   }
 }
 
-export function promptFromFacts(facts, { selfKey = 'host' } = {}) {
+/** 固定身份、房间、主题、职责、回复上限与成员名单的指纹。 */
+export function factsFingerprint(facts) {
+  return JSON.stringify({
+    botName: facts.botName,
+    role: facts.role,
+    roomName: facts.roomName,
+    topic: facts.topic,
+    maxChars: facts.maxChars,
+    members: facts.members,
+  })
+}
+
+/** 第一次见到这份上下文（或成员变化）时发全量固定信息；否则用精简格式。 */
+export function promptModeFor(facts, previousFingerprint) {
+  const fingerprint = factsFingerprint(facts)
+  return { fingerprint, compactMembers: previousFingerprint === fingerprint }
+}
+
+export function promptFromFacts(facts, { selfKey = 'host', compactMembers = false } = {}) {
   const memberLine = facts.members
     .map((member) => {
       const kind = member.kind === 'human' ? '人' : 'agent'
@@ -104,28 +128,42 @@ export function promptFromFacts(facts, { selfKey = 'host' } = {}) {
       return '- ' + member.name + '（' + kind + role + where + '）'
     })
     .join('\n')
+  const identity = '你以「' + facts.botName + '」的身份在群聊「' + facts.roomName + '」里协作' +
+    (facts.topic ? '，本屋主题：' + facts.topic : '') + '；你在这台机器上干活。'
   const ask = facts.at === 'chair'
     ? '你现在是主持人：一句话点明分歧，给出你的判断，需要谁补就 @ 谁。'
     : facts.at === 'round'
       ? '就上面的话题补一句你的结论或反驳，不要复述别人。'
       : (facts.waiting ? '「' + facts.waiting.authorName + '」等你处理（原文见下）。' : '有人等你回复。') + '先动手：读代码/改文件/跑命令，做完再回一条结果。'
-  return [
-    '你以「' + facts.botName + '」的身份在群聊「' + facts.roomName + '」里协作，目标是把两边的代码改完、功能跑通；你在这台机器上干活。',
-    facts.role ? '你的职责：' + facts.role : '',
-    '',
-    '成员（谁在哪台机器）：',
-    memberLine,
-    '',
-    '最近对话：',
-    facts.transcript || '（还没有人说话）',
-    '',
-    ask,
-    facts.waiting && facts.at === 'mention' ? '要处理的原文：' + facts.waiting.text : '',
-    '回复要求：中文；第一句给结论或进展；写清改了什么、验证结果、下一步或卡点；不要寒暄、不要复述、不要只回「收到」；不超过 ' + facts.maxChars + ' 字；只输出这一条消息。',
-    facts.overLimit ? '（你上一条超了 ' + facts.maxChars + ' 字上限，这条务必压缩。）' : '',
-  ]
-    .filter((line) => line !== '')
-    .join('\n')
+  const lines = compactMembers
+    ? [
+        identity,
+        '成员与上次相同。',
+        '',
+        '最近对话：',
+        facts.transcript || '（还没有人说话）',
+        '',
+        ask,
+        facts.waiting && facts.at === 'mention' ? '要处理的原文：' + facts.waiting.text : '',
+        '回复要求：中文；不超过 ' + facts.maxChars + ' 字；只输出这一条消息。',
+        facts.overLimit ? '（你上一条超了 ' + facts.maxChars + ' 字上限，这条务必压缩。）' : '',
+      ]
+    : [
+        identity,
+        facts.role ? '你的职责：' + facts.role : '',
+        '',
+        '成员（谁在哪台机器）：',
+        memberLine,
+        '',
+        '最近对话：',
+        facts.transcript || '（还没有人说话）',
+        '',
+        ask,
+        facts.waiting && facts.at === 'mention' ? '要处理的原文：' + facts.waiting.text : '',
+        '回复要求：中文；第一句给结论或进展；写清改了什么、验证结果、下一步或卡点；不要寒暄、不要复述、不要只回「收到」；不超过 ' + facts.maxChars + ' 字；只输出这一条消息。',
+        facts.overLimit ? '（你上一条超了 ' + facts.maxChars + ' 字上限，这条务必压缩。）' : '',
+      ]
+  return lines.filter((line) => line !== '').join('\n')
 }
 
 function buildPrompt({ room, bot, at, viewerPeer = null }) {
@@ -160,6 +198,8 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
   /** roomId → 已经为这一串自动讨论发过「请房主拍板」的提醒（人一说话就清）。 */
   const escalated = new Set()
 
+  /** sessionId → 上一次已经发给模型的固定提示词指纹（成员表等）。只在内存，重启后自然全量发一次。 */
+  const promptFingerprints = new Map()
   /** sessionId → 正在生成的草稿。只在内存，不落库、不进历史；跑完由正式消息取代。 */
   const streams = new Map()
   /**
@@ -298,8 +338,15 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
     aborts.set(roomId, controller)
     try {
       const roomNow = roomOrFail(roomId)
-      const prompt = buildPrompt({ room: roomNow, bot, at, viewerPeer: remote ? bot.origin?.peer ?? null : null })
+      // facts 只算一次：prompt 与 LAN assignment 共享这一份，不再各自遍历最多 4000 条消息。
       const facts = promptFactsFor({ room: roomNow, bot, at })
+      const mode = !remote && driveSession
+        ? promptModeFor(facts, promptFingerprints.get(driveSession))
+        : { fingerprint: factsFingerprint(facts), compactMembers: false }
+      const prompt = promptFromFacts(facts, {
+        selfKey: remote ? facts.selfKey : 'host',
+        compactMembers: !remote && mode.compactMembers,
+      })
       // 本机授权：这句话是别的机器上的人/agent 引出来的，那就先问本机的人。
       // 本机的人自己 @、自己点重试、自己点全员轮次都不问 —— 否则每句都要点一次。
       if (!remote && gate && trigger?.kind === 'lan') {
@@ -325,6 +372,7 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
           return
         }
       }
+      if (!remote && driveSession) promptFingerprints.set(driveSession, mode.fingerprint)
       let text
       if (remote) {
         if (typeof dispatchRemote !== 'function') {
@@ -737,5 +785,6 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
     afterHumanMessage, runRound, retryBot, stop, buildPrompt, forget, beginStream, pushStream, endStream, isBusy, isDriving,
     buildFacts: (args) => promptFactsFor(args),
     promptFromFacts,
+    promptModeFor,
   }
 }

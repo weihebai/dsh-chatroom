@@ -366,3 +366,85 @@ test('排队溢出：屋里留一条说明，说清刚才那几句没排上', as
   release()
   await settle(store)
 })
+
+/* ---- D3：提示词瘦身与固定信息去重 ---- */
+
+test('提示词：同一会话第二轮不再重复成员表，只留一行「成员与上次相同」', async () => {
+  const state = emptyState()
+  const room = createRoom(state, { name: '瘦身' })
+  const store = fakeStore(state)
+  addBot(store, room, '阿甲', 'bot_d3')
+  const prompts = []
+  const speaker = createSpeaker({
+    store,
+    runner: { async say(bot, prompt) { prompts.push(prompt); return { text: '收到' } } },
+  })
+  const first = postMessage(state, { roomId: room.id, authorId: state.self.id, text: '@阿甲 第一句' })
+  speaker.afterHumanMessage({ roomId: room.id, messageId: first.id })
+  await settle(store)
+  assert.match(prompts[0], /成员（谁在哪台机器）：/, '第一次要发全量成员表')
+
+  const second = postMessage(state, { roomId: room.id, authorId: state.self.id, text: '@阿甲 第二句' })
+  speaker.afterHumanMessage({ roomId: room.id, messageId: second.id })
+  await settle(store)
+  assert.equal(prompts.length, 2)
+  assert.doesNotMatch(prompts[1], /成员（谁在哪台机器）：/, '第二轮不该再贴一遍成员表')
+  assert.match(prompts[1], /成员与上次相同/)
+})
+
+test('提示词：成员表变了，下一轮要重新发全量', async () => {
+  const state = emptyState()
+  const room = createRoom(state, { name: '变化' })
+  const store = fakeStore(state)
+  const a = addBot(store, room, '阿甲', 'bot_a3')
+  const prompts = []
+  const speaker = createSpeaker({
+    store,
+    runner: { async say(bot, prompt) { prompts.push(prompt); return { text: '收到' } } },
+  })
+  const first = postMessage(state, { roomId: room.id, authorId: state.self.id, text: '@阿甲 一' })
+  speaker.afterHumanMessage({ roomId: room.id, messageId: first.id })
+  await settle(store)
+
+  addBot(store, room, '阿乙', 'bot_b3')
+  const third = postMessage(state, { roomId: room.id, authorId: state.self.id, text: '@阿甲 二' })
+  speaker.afterHumanMessage({ roomId: room.id, messageId: third.id })
+  await settle(store)
+  assert.equal(prompts.length, 2)
+  assert.match(prompts[1], /成员（谁在哪台机器）：/, '成员变了就要重新发')
+  assert.match(prompts[1], /阿乙/)
+  assert.ok(a)
+})
+
+test('提示词：被 @ 的原文按房间上限保留，600 字不被截断', () => {
+  const state = emptyState()
+  const room = createRoom(state, { name: '长文' })
+  updateRoom(state, { roomId: room.id, rules: { maxChars: 2000 } })
+  const store = fakeStore(state)
+  const bot = addBot(store, room, '阿甲', 'bot_long')
+  const long = '需'.repeat(600) // 恰好 600 字
+  assert.equal(long.length, 600)
+  postMessage(state, { roomId: room.id, authorId: state.self.id, text: '@阿甲 ' + long })
+  const speaker = createSpeaker({ store, runner: { async say() { return { text: '' } } } })
+  const facts = speaker.buildFacts({ room: state.rooms[0], bot: { id: bot.id, name: '阿甲' }, at: 'mention' })
+  const prompt = speaker.promptFromFacts(facts, { selfKey: 'host' })
+  assert.ok(prompt.includes(long), '600 字的原文要完整出现在提示词里')
+  assert.doesNotMatch(prompt, /…$/)
+})
+
+test('提示词：没写主题时不硬塞一句写死的目标', () => {
+  const state = emptyState()
+  const room = createRoom(state, { name: '无主题' })
+  const store = fakeStore(state)
+  const bot = addBot(store, room, '阿甲', 'bot_topic')
+  const speaker = createSpeaker({ store, runner: { async say() { return { text: '' } } } })
+  postMessage(state, { roomId: room.id, authorId: state.self.id, text: '@阿甲 在吗' })
+  const facts = speaker.buildFacts({ room: state.rooms[0], bot: { id: bot.id, name: '阿甲' }, at: 'mention' })
+  const prompt = speaker.promptFromFacts(facts, { selfKey: 'host' })
+  assert.doesNotMatch(prompt, /目标是把两边的代码改完、功能跑通/, '不该再写死目标')
+  assert.doesNotMatch(prompt, /本屋主题：/)
+
+  updateRoom(state, { roomId: room.id, topic: '核对退货率' })
+  const facts2 = speaker.buildFacts({ room: state.rooms[0], bot: { id: bot.id, name: '阿甲' }, at: 'mention' })
+  assert.match(speaker.promptFromFacts(facts2, { selfKey: 'host' }), /本屋主题：核对退货率/)
+})

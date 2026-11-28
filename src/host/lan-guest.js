@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { promptFromFacts } from './speak.js'
+import { promptFromFacts, promptModeFor } from './speak.js'
 import { hostname } from 'node:os'
 import { BUILD, baseUrl, fail, getJson, parseTarget, postJson } from './lan.js'
 import { isWhaleColor } from './palette.js'
@@ -107,6 +107,8 @@ function mirrorRoom(record, snapshot) {
 export function createLanGuest({ store, runner, gate = null, log = () => {} } = {}) {
   /** linkId → {stopped, controller, rejoining} —— 只放运行时，不落盘。 */
   const runtimes = new Map()
+  /** 执行方本机按 sessionId 记：固定成员说明上次已经发过；重启后自然清空。 */
+  const promptFingerprints = new Map()
 
   const links = () => store.state.links ?? []
   const linkById = (id) => links().find((link) => link.id === id) ?? null
@@ -559,8 +561,12 @@ export function createLanGuest({ store, runner, gate = null, log = () => {} } = 
      * 更早的宿主不发 selfKey，只能沿用 peerId（那时的行为本来就是这样）。
      */
     const facts = assignment.facts
+    const promptMode = facts ? promptModeFor(facts, promptFingerprints.get(bot.sessionId)) : null
     const prompt = facts
-      ? promptFromFacts(facts, { selfKey: typeof facts.selfKey === 'string' ? facts.selfKey : record.peerId })
+      ? promptFromFacts(facts, {
+          selfKey: typeof facts.selfKey === 'string' ? facts.selfKey : record.peerId,
+          compactMembers: promptMode.compactMembers,
+        })
       : assignment.prompt
     /**
      * 本机授权：这条是别的机器派过来的，执行前按本机档位决定。
@@ -607,6 +613,8 @@ export function createLanGuest({ store, runner, gate = null, log = () => {} } = 
       const room = store.state.rooms.find((row) => row.id === record.localRoomId)
       const bound = room?.members.find((member) => member.botId === assignment.agentId && member.origin?.kind === 'local' && member.sessionBound === true)
       const sessionBot = bound ? { ...bot, sessionId: bound.sessionId, external: bound.external === true } : bot
+      // 授权通过后，这份固定上下文才算已经送进本机 agent 的会话。
+      if (facts && promptMode) promptFingerprints.set(sessionBot.sessionId, promptMode.fingerprint)
       beat = setInterval(() => {
         postJson(
           `${baseUrl(record.host, record.port)}/lan/hold`,
