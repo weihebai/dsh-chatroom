@@ -415,12 +415,19 @@ LAN 那台机器上的增量在它本机，宿主要额外转发才能看到（�
 `publicOf` 里狠截（`PROMPT_SHOWN` 只是防「有人往 facts 里塞一段超长文本」的上限，
 真截了会在正文末尾写明截了多少）。
 
+**「哪些成员在这台机器上」由 `facts.selfKey` 告诉执行方**：宿主按 `member.origin.peer`
+（来源地址）给成员归组，那是宿主才知道的值；加入方拿自己的 `peerId` 去比永远对不上，
+结果它自己那台机器的人和 agent 会被写成「从 LAN 进来」。所以 `promptFactsFor` 把
+`selfKey` 一起放进 facts（就是 `machineKeyOf(bot)`），执行方用它渲染「本机（你这台机器）」。
+更早的宿主不发这个字段，执行方退回按 `peerId` 比 —— 也就是那时的行为。
+
 **为什么不把授权做成房间里的「回复同意」**（issue 里最初那版）：在群里回一句话太容易被
 agent 抢答（`authorId === 'me'` 之外还有远程 agent），而且用户看不见请求就要先读懂一整段 prompt。
 窗口把「谁、哪台机器、要哪个 agent 做什么」摆在前面，点一下就是授权，不需要多一种房间语义。
 
 **等待不能撞上派发的超时窗口**：默认 45 秒没回音就落失败占位，而人可能在开会。
-所以 `ask` 的加入方在弹卡之前先 `POST /lan/hold` 把这一轮的期限往后延（单次 ≤180s，总计 ≤300s）；
+所以 `ask` 的加入方在弹卡之前先 `POST /lan/hold` 把这一轮的期限往后延（单次 ≤180s；
+从入队算起总计不超过 `MAX_ASSIGN_WAIT` = 30 分钟）；
 老宿主没有这条路由（404）时退回原来的窗口，不影响正确性。
 
 **待授权队列只在内存里**（`guard.js`）：它描述「此刻有一个回合在等人点按钮」，重启后那个回合早没了。
@@ -440,7 +447,7 @@ agent 抢答（`authorId === 'me'` 之外还有远程 agent），而且用户看
 | POST | `/lan/message` | `{peerId, text, opKey}` → 以该 peer 的人身份发言，回投影 |
 | GET | `/lan/assignments?peerId=` | 长轮询（25s），领取一条待执行的 agent 回合（带 `from`：谁、哪台机器、对方原话） |
 | POST | `/lan/reply` | `{peerId, assignmentId, text\|error\|denied}`（`denied` = 那台机器的授权没过，宿主落 `notice` 而不是失败占位） |
-| POST | `/lan/hold` | `{peerId, assignmentId, ms}` → 把这轮派发的等待期限往后延（对面在等人点授权；上限 180s/次、300s/轮） |
+| POST | `/lan/hold` | `{peerId, assignmentId, ms}` → 把这轮派发的等待期限往后延（对面在等人点授权；单次 ≤180s，从入队算起总共 ≤30 分钟） |
 | POST | `/lan/read` | `{peerId, seq}` → 标记已读，回投影（避免旧快照把未读闪回来） |
 | POST | `/lan/self` | `{peerId, name?, color?}` → 改这个 peer 的人名和/或它在这间屋里的虎鲸座位；回 `{renamed, colored, snapshot}`（颜色被占 → `color_taken`） |
 | POST | `/lan/messages` | `{peerId, beforeSeq, limit}` → 更早的一页消息（房间从 `peerId` 认，不看请求里的 roomId） |

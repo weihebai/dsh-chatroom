@@ -48,6 +48,11 @@ function withAbort(promise, signal) {
   return Promise.race([promise, aborted])
 }
 
+/** 成员在提示词里按哪台机器归组：本机是 'host'，LAN 进来的按来源地址。 */
+function machineKeyOf(member) {
+  return member.origin?.kind === 'lan' ? member.origin.peer || 'remote' : 'host'
+}
+
 export function promptFactsFor({ room, bot, at }) {
   const visible = room.messages.filter((message) => message.status !== 'error' && message.status !== 'notice')
   const mineAt = visible.map((message) => message.authorId).lastIndexOf(bot.id)
@@ -64,6 +69,9 @@ export function promptFactsFor({ room, bot, at }) {
   const waiting = visible.filter((message) => (message.mentions ?? []).includes(bot.id)).at(-1)
   return {
     botName: bot.name,
+    // 这个 agent 自己那台机器在 members[].machineKey 里叫什么。执行方拿它当 selfKey：
+    // 加入方并不知道宿主用哪个值（来源 IP）标记它，用自己的 peerId 去比永远对不上。
+    selfKey: machineKeyOf(bot),
     role: bot.role ? String(bot.role).slice(0, 80) : '',
     roomName: room.name,
     topic: room.topic || '',
@@ -75,7 +83,7 @@ export function promptFactsFor({ room, bot, at }) {
       name: member.name,
       kind: member.kind === 'human' ? 'human' : 'agent',
       role: member.role ? String(member.role).slice(0, 40) : '',
-      machineKey: member.origin?.kind === 'lan' ? member.origin.peer || 'remote' : 'host',
+      machineKey: machineKeyOf(member),
       machine: member.origin?.kind === 'lan' ? member.origin.machine || member.origin.peer || '远程' : '',
     })),
     transcript,

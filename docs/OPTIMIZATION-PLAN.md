@@ -370,14 +370,13 @@ E4 是改动面最大的一步，放在最后做。做之前确认 C、D 节已�
   正文区本来就有 `max-height` + 滚动，不需要靠截断来控高度。
 - 新增两条测试（`test/auth-gate.test.mjs`）：卡片文本 === agent 收到的文本（真 HTTP、两实例）；
   超长提示词截断时必须自称截断。已确认两条在旧实现上失败。
-- **给 D3 的发现**：`promptFromFacts` 的 `selfKey` 与 `facts.members[].machineKey` 对不上 ——
-  `machineKey` 取 `member.origin.peer`（来源 **IP**），而加入方传的 `selfKey` 是 `record.peerId`，
-  两者永不相等。所以加入方自己看到的提示词里，它自己那台机器的人与 agent 被写成
-  「从 LAN 进来（IP）」，而不是「本机（你这台机器）」。宿主侧那份（`viewerPeer` 也取 `origin.peer`）
-  反而是对的。改法之一：`selfKey` 从 facts 里反查（`members` 中 `kind==='agent'` 且
-  `name === facts.botName` 那条的 `machineKey`）。A2 只钉「卡片 === 执行」，没有动它。
-- 另记一条文档不符：`ARCHITECTURE.md` 写 `/lan/hold` 上限「180s/次、300s/轮」，
-  代码里轮次上限是 `MAX_ASSIGN_WAIT = 1_800_000`（30 分钟）。
+- **已顺手修（原记为 D3 的发现）**：`promptFromFacts` 的 `selfKey` 与 `facts.members[].machineKey`
+  对不上 —— `machineKey` 取 `member.origin.peer`（来源 **IP**），而加入方传的 `selfKey` 是
+  `record.peerId`，两者永不相等，于是加入方自己那台机器被写成「从 LAN 进来」。
+  现在 `promptFactsFor` 把 `selfKey = machineKeyOf(bot)` 一起放进 facts，执行方优先用它；
+  更早的宿主不发这个字段时退回按 `peerId` 比（就是原来的行为）。D3 不用再处理这一条。
+- **已顺手修（文档不符）**：`ARCHITECTURE.md` 原写 `/lan/hold` 上限「180s/次、300s/轮」，
+  代码是「单次 ≤180s、从入队算起总计 ≤`MAX_ASSIGN_WAIT` = 30 分钟」，文档已按代码改正。
 
 - 待决：LAN 宿主是否改为「有房间需要分享时才监听 0.0.0.0」，或增加一个开关（来自 A4）。
 - 待决：本机投影是否改为只带当前房间的完整消息（来自 D2，涉及客户端契约）。

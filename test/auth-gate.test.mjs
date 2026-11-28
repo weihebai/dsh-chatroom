@@ -291,9 +291,10 @@ test('加入方侧：授权卡上给人看的就是执行时递进去的那一�
     // 这一条是重点：人点「允许」时看见的字符串，必须就是递进 agent 的那一个。
     // 以前卡片用的是宿主发来的 prompt，执行时又拿 facts 在本机重算一遍，两者并不相同。
     assert.equal(card.prompt, ran.text, '卡片展示的提示词和执行时用的必须是同一段')
-    // 顺带确认这一份确实是「本机重算」的那份：宿主视角会把加入方的人和 agent 标成从 LAN 进来，
-    // 而卡片上写的是执行方自己拼出来的成员表。
-    assert.match(card.prompt, /成员（谁在哪台机器）/)
+    // 视角也要对：宿主按来源地址给成员归组，加入方必须拿 facts.selfKey 去比，
+    // 用自己的 peerId 永远比不上 —— 那样它自己那台机器会被写成「从 LAN 进来」。
+    assert.match(card.prompt, /本机（你这台机器）/, '自己那台机器要标成本机')
+    assert.doesNotMatch(card.prompt, /阿甲（agent[^）]*从 LAN 进来/, '要跑的 agent 不该被说成从 LAN 进来的别人')
     assert.equal(card.agentName, '阿甲')
   } finally {
     await disposeAll(guest, host)

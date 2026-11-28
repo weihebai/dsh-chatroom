@@ -488,8 +488,15 @@ export function createLanGuest({ store, runner, gate = null, log = () => {} } = 
      * 本机重算的才是「谁在这台机器上」。
      *
      * 所以先算，再把同一个变量交给授权卡和执行。旧宿主不带 facts，退回它给的整段。
+     *
+     * 「哪几个成员在这台机器上」由宿主在 facts.selfKey 里告诉我们：宿主按来源地址给
+     * 成员归组，这台机器自己的 peerId 不在那张表里，拿它去比永远对不上。
+     * 更早的宿主不发 selfKey，只能沿用 peerId（那时的行为本来就是这样）。
      */
-    const prompt = assignment.facts ? promptFromFacts(assignment.facts, { selfKey: record.peerId }) : assignment.prompt
+    const facts = assignment.facts
+    const prompt = facts
+      ? promptFromFacts(facts, { selfKey: typeof facts.selfKey === 'string' ? facts.selfKey : record.peerId })
+      : assignment.prompt
     /**
      * 本机授权：这条是别的机器派过来的，执行前按本机档位决定。
      *
