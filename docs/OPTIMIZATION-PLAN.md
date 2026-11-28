@@ -699,6 +699,19 @@ E4 是改动面最大的一步，放在最后做。做之前确认 C、D 节已�
 测试：`test/escalate.test.mjs` +4 条（第二轮无成员表；成员变化后重新发；600 字原文不截断；
 无主题时没有目标句、有主题时出现）。全套 213 条通过。
 
+### E3（已完成）
+
+- CSS 单行规则按重复选择器合并：74 条冗余定义删除（386 → 312），对合并前后每个选择器的
+  最终属性映射逐项比较，**0 项差异**。对存在中间同属性且可能作用于同一元素的规则，保留原定义，
+  不冒险移动声明。`@media` / `@keyframes` 规则不在本次处理范围。
+- 四处硬编码中文（房间无 agent、无匹配 agent、列表为空、离线）移入 ZH/EN 文案表。
+- 删除未使用的 `whaleHex`、`props_openPanel`、只写不读的 `panelMounted`。
+- `unreadTotal(snapshot)` 复用已在 D1 引入；store、NavEntry、SessionToggle、NavIcon 共用同一求和逻辑。
+- 文件区块标记已有「文案 / CSS / 工具 / 数据层 / 组件 / 挂载」，补充「侧栏面板 / 外壳」分段；未移动组件代码，避免大范围纯排序 diff。
+- 验证：`node --check lib/client.js`；串行全套测试 213/213；CSS 最终声明映射 0 差异。
+- `preview:shots` 未能完成：需要先执行 `preview:build`，但环境缺少 `esbuild`（`ERR_MODULE_NOT_FOUND`），
+  未安装依赖；截图目测无法验证。直接运行 shoot 时服务器也因缺少生成的 `entry.js` 返回 500。
+
 ### E2（已完成，一条未做）
 
 - `lan-host.js`：
