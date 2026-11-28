@@ -43,6 +43,10 @@ export function createBotRunner(ctx, { log = () => {} } = {}) {
   const agents = new Map()
   /** sessionId → 最近一次真正发进房间的那条回复的消息 id，用来分辨「这一轮到底有没有新话」。 */
   const posted = new Map()
+  /** sessionId → 正在建/恢复这个 agent 的 Promise：并发首次调用不该各建一份会话。 */
+  const pendingAgents = new Map()
+  /** sessionId → 串行锁：同一个会话同一时刻只递一句话，否则两句会挤进同一轮。 */
+  const locks = new Map()
 
   const idOf = (reply) => reply?.data?.message?.id ?? null
 
@@ -97,6 +101,20 @@ export function createBotRunner(ctx, { log = () => {} } = {}) {
   async function ensureAgent(bot) {
     const live = agents.get(bot.sessionId)
     if (live) return live
+    // 同一个会话被两处同时首次使用（同一 agent 在两个房间被 @）：只建一次，
+    // 否则两边各 resume/create 一遍，会话落盘可能互相踩。
+    const inflight = pendingAgents.get(bot.sessionId)
+    if (inflight) return inflight
+    const task = ensureAgentOnce(bot)
+    pendingAgents.set(bot.sessionId, task)
+    try {
+      return await task
+    } finally {
+      pendingAgents.delete(bot.sessionId)
+    }
+  }
+
+  async function ensureAgentOnce(bot) {
     const registry = requireService('agents')
     const already = registry.get?.(bot.sessionId)
     if (already) {
@@ -190,12 +208,37 @@ export function createBotRunner(ctx, { log = () => {} } = {}) {
    * 让一个 Bot 说一句话。
    * @returns {Promise<{text: string, sessionId: string}>}
    */
-  async function say(bot, prompt, { signal, waitIdleFirst = false } = {}) {
+  async function say(bot, prompt, options = {}) {
+    return withSessionLock(bot.sessionId, () => sayOnce(bot, prompt, options))
+  }
+
+  /**
+   * 同一个会话一次只跑一句话。
+   *
+   * 同一个 agent 可以在两间屋里被同时 @ —— 两边各自 followup，两句会挤进同一轮，
+   * 而 say 读回来的「最后一条 assistant 消息」两边会拿到同一句：一个房间看到的是
+   * 另一个房间的回答。串行之后，第二句等第一句收尾再递。
+   */
+  function withSessionLock(sessionId, run) {
+    const previous = locks.get(sessionId) ?? Promise.resolve()
+    const next = previous.then(run, run)
+    const guard = next.catch(() => {})
+    locks.set(sessionId, guard)
+    guard.then(() => {
+      if (locks.get(sessionId) === guard) locks.delete(sessionId)
+    })
+    return next
+  }
+
+  async function sayOnce(bot, prompt, { signal } = {}) {
     const agent = await ensureAgent(bot)
     // 外部成员背后是用户正在用的那个会话，它可能还在跑自己的回合。
     // 先等它闲下来再递话 —— 否则那句「轮到你」会被塞进正在进行的回合里，
     // 跑完读回来的其实是这一轮原本的回答，而不是对房间那句话的回应。
-    if (waitIdleFirst && agent.status === 'running' && typeof agent.whenIdle === 'function') {
+    // 递话之前必须先确认这个会话空闲：它还在跑的时候 followup，那句话会被塞进正在进行的回合，
+    // 读回来的其实是那一轮原本的回答。外部成员（用户正在用的会话）一直是这样；
+    // 插件自己驱动的 agent 也一样 —— 点过「停下」之后它的回合可能还在跑。
+    if (agent.status === 'running' && typeof agent.whenIdle === 'function') {
       await agent.whenIdle(signal)
     }
     const baseline = await baselineOf(bot.sessionId)

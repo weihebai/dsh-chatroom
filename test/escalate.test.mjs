@@ -266,3 +266,103 @@ test('流式草稿只 notify 不 commit：一次回复不该反复重写 state.j
   assert.ok(notifies >= 2, `推草稿要叫醒界面，实际只 notify 了 ${notifies} 次`)
   assert.equal(commits, 0, `推草稿不该 commit（那会排一次全量写盘），实际 ${commits} 次`)
 })
+
+/**
+ * 同一个 agent 对同一件事只答一遍。
+ *
+ * agent 在回合里用房间工具发了一句 @B，它自己的回复里又 @ 了 B —— 前者进 pending，
+ * 后者在本轮里直接接力。两处都派发的话，B 会把同一件事答两遍（还各占一次预算）。
+ * 收尾 drain 必须知道「这一轮谁已经说过了」。
+ */
+test('回合内工具 @ 了 B、回复里又 @ 了 B：B 只说一次', async () => {
+  const store = fakeStore(emptyState())
+  const room = createRoom(store.state, { name: '联调' })
+  const a = addBot(store, room, '阿甲', 'bot_a')
+  addBot(store, room, '阿乙', 'bot_b')
+  const seen = []
+  let speaker = null
+  const runner = {
+    async say(bot) {
+      seen.push(bot.name)
+      if (bot.name === '阿甲') {
+        // 模拟「回合内用房间工具发了一句 @阿乙」
+        const posted = postMessage(store.state, { roomId: room.id, authorId: a.id, text: '@阿乙 你来' })
+        speaker.afterHumanMessage({ roomId: room.id, messageId: posted.id })
+        return { text: '@阿乙 我也叫你一声' }
+      }
+      return { text: '收到' }
+    },
+  }
+  speaker = createSpeaker({ store, runner })
+  const message = postMessage(store.state, { roomId: room.id, authorId: store.state.self.id, text: '@阿甲 开始' })
+  speaker.afterHumanMessage({ roomId: room.id, messageId: message.id })
+  await settle(store)
+  assert.deepEqual(seen, ['阿甲', '阿乙'], `阿乙不该被派发两次，实际 ${JSON.stringify(seen)}`)
+})
+
+/**
+ * 点过「停下」之后，旧回合才跑完 —— 那句话不属于现在这一轮。
+ *
+ * 以前只 abort 了等待，回合本身还在跑；跑完照样 complete 落库。于是「停了还在说」，
+ * 屋子被清空之后又凭空多一句更莫名其妙。判据是本轮 token：不在了就丢掉。
+ */
+test('「停下」之后旧回合跑完的回复不落进房间', async () => {
+  const store = fakeStore(emptyState())
+  const room = createRoom(store.state, { name: '联调' })
+  addBot(store, room, '阿甲', 'bot_a')
+  let release = null
+  const runner = {
+    say: () => new Promise((resolve) => {
+      release = () => resolve({ text: '晚到的这一句' })
+    }),
+  }
+  const speaker = createSpeaker({ store, runner })
+  const message = postMessage(store.state, { roomId: room.id, authorId: store.state.self.id, text: '@阿甲 干活' })
+  speaker.afterHumanMessage({ roomId: room.id, messageId: message.id })
+  await new Promise((resolve) => setTimeout(resolve, 20))
+
+  speaker.stop(room.id)
+  release()
+  await new Promise((resolve) => setTimeout(resolve, 60))
+
+  assert.ok(
+    !store.state.rooms[0].messages.some((row) => row.text.includes('晚到的这一句')),
+    '停下之后旧回合的回复不该落库',
+  )
+  assert.equal(store.state.rooms[0].activity, null, '也不该还挂着「正在发言」')
+})
+
+/**
+ * 攒着的话太多时不能静默丢。
+ *
+ * 一轮还在跑时插进来的话会排队（上限 8 条）。以前超了就把最早那条悄悄删掉：
+ * 人明明说了，屋里再没人理，看起来像 agent 不理人。现在要在屋里留一句说明。
+ */
+test('排队溢出：屋里留一条说明，说清刚才那几句没排上', async () => {
+  const store = fakeStore(emptyState())
+  const room = createRoom(store.state, { name: '联调' })
+  addBot(store, room, '阿甲', 'bot_a')
+  let release = null
+  const runner = {
+    say: () => new Promise((resolve) => {
+      release = () => resolve({ text: '慢的那一句' })
+    }),
+  }
+  const speaker = createSpeaker({ store, runner })
+  const first = postMessage(store.state, { roomId: room.id, authorId: store.state.self.id, text: '@阿甲 第一句' })
+  speaker.afterHumanMessage({ roomId: room.id, messageId: first.id })
+  await new Promise((resolve) => setTimeout(resolve, 20))
+
+  // 这一轮还在跑，后面 9 句都只能排队（上限 8）
+  for (let index = 0; index < 9; index += 1) {
+    const queued = postMessage(store.state, { roomId: room.id, authorId: store.state.self.id, text: `插话 ${index}` })
+    speaker.afterHumanMessage({ roomId: room.id, messageId: queued.id })
+  }
+
+  const notice = store.state.rooms[0].messages.find((row) => row.status === 'notice')
+  assert.ok(notice, '排队溢出要留一条说明')
+  assert.match(notice.text, /没排上/)
+
+  release()
+  await settle(store)
+})

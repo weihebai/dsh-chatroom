@@ -285,11 +285,22 @@ export function createChatroomTool(runtime, { log = () => {} } = {}) {
       if (target.id === speaker.id) fail('self_target', '你要 @ 的就是你自己的身份（' + speaker.name + '），换个成员再问。')
       // 不给 timeoutSec 就发完即回（整轮可能要几分钟，别把会话卡死）。
       const waitMs = input.timeoutSec === undefined ? 0 : askTimeout(input.timeoutSec)
+      /**
+       * 这间屋正在跑一轮时，**不能等回复**。
+       *
+       * 等的话就是等自己：这句话会进 pending，而 pending 要等当前这一轮收尾才处理，
+       * 当前这一轮又卡在这次工具调用上 —— 只能靠超时解开（最长 180 秒，最后一句回复都没有）。
+       * 这是「被房间派发起来的 agent 在回合里 root 同屋另一个 agent」的常态路径。
+       */
+      const busy = runtime.speaker?.isBusy?.(room.id) === true
       if (room.remote) {
         const lan = lanOf(runtime)
         await lan.announceAgents?.()
         await lan.send({ roomId: room.id, text: withMentions(body, [target.name]), mentions: [target.name], authorBotId: speaker.botId })
-        if (!waitMs) return { message: '已把消息发给「' + target.name + '」（@ 了它）。这条不等回复；要看结果就让我 read 一下房间，或加 timeoutSec 让我等。' }
+        if (!waitMs || busy) {
+          const why = busy ? '这一轮还在跑，它会在这轮结束后接到；这条不等回复。' : '这条不等回复；要看结果就让我 read 一下房间，或加 timeoutSec 让我等。'
+          return { message: '已把消息发给「' + target.name + '」（@ 了它）。' + why }
+        }
         const reply = await waitForReply({ store, roomId: room.id, targetId: target.id, afterSeq: room.nextSeq - 1, timeoutMs: waitMs })
         return { message: replyMessage(target, reply, input.timeoutSec) }
       }
@@ -305,7 +316,10 @@ export function createChatroomTool(runtime, { log = () => {} } = {}) {
         })
       })
       runtime.speaker.afterHumanMessage({ roomId: room.id, messageId: posted.id })
-      if (!waitMs) return { message: '已把消息发给「' + target.name + '」（@ 了它）。这条不等回复；要看结果就让我 read 一下房间，或加 timeoutSec 让我等。' }
+      if (!waitMs || busy) {
+        const why = busy ? '这一轮还在跑，它会在这轮结束后接到；这条不等回复。' : '这条不等回复；要看结果就让我 read 一下房间，或加 timeoutSec 让我等。'
+        return { message: '已把消息发给「' + target.name + '」（@ 了它）。' + why }
+      }
       const reply = await waitForReply({ store, roomId: room.id, targetId: target.id, afterSeq: posted.seq, timeoutMs: waitMs })
       return { message: replyMessage(target, reply, input.timeoutSec) }
     }

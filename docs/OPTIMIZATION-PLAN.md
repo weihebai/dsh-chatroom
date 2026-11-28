@@ -452,5 +452,33 @@ E4 是改动面最大的一步，放在最后做。做之前确认 C、D 节已�
 - 未做（记在这里）：`lan-host.js` 的 `reconcileAgents` 在循环里逐个 `addMember`，中途撞
   `room_full` 会留下已加进去的那几个成员 —— 要修得给那段加回滚或先算够不够坐，属于另一件事。
 
+### B5（已完成）
+
+五个子项各自的落点：
+
+1. **ask 死锁**：`speaker.isBusy(roomId)`，房间正在跑一轮时 ask 只发不等、并说明原因。
+   以前那句话进 `pending`，而当前这一轮正卡在这次工具调用上，只能等超时（最长 180 秒）。
+2. **重复派发**：`settle` 把本轮 `spoke` 交给 `drainPending`，`start` 过滤掉本轮已发言的人。
+   **只对 agent 自己用工具发的消息生效**（`authorKind !== 'human'`）—— 人在这期间插的话
+   点名了谁就必须照样叫谁；第一版没区分，把「人插话点名 B」也跳过了，被既有的插话用例挡下来。
+3. **停止**：`complete()` 落库前查本轮 token，停下之后晚到的回复直接丢；`runner.say` 递话前
+   一律 `whenIdle()`（不再只对外部成员），旧回合还在跑时不会把新的一句塞进去。
+   **未做**：真正中断 agent 的模型调用。DSH 的 Agent 中断 API 我在这台机器上核实不了
+   （沙箱禁止读 `app.asar` 内的源码，`agents` 服务的契约里也只有 `create/resume/get/register`），
+   按「不猜 API」处理 —— 需要一次能读源码或能开 DSH 文档的会话补上。
+4. **跨房间并发**：`turn.js` 按 sessionId 加串行锁，`ensureAgent` 缓存进行中的 Promise
+   （并发首次调用只 resume/create 一次）。
+5. **pending 与内存表**：溢出时在屋里留一条 notice 说明「最早的 N 条没排上」；`forget` 额外清
+   `dispatched`。
+
+新增/改动测试：
+- `test/turn.test.mjs`（新文件，已加进 `package.json`）：递话前等空闲、同会话串行、并发只建一次会话。
+- `test/escalate.test.mjs`：工具 @ 与回复 @ 只让 B 说一次；停下后旧回复不落库；排队溢出的说明。
+- `test/tool.test.mjs`：房间忙时 ask 立即返回（并更新了两条已失效的 `waitIdleFirst` 断言，
+  那个选项现在没了：等空闲由 `turn.js` 无条件做）。
+- 已确认：前 5 条在旧实现上失败（`turn.test` 3 条 + `escalate` 3 条）；ask 那条未做旧实现对照
+  （旧代码会真的等满 timeoutSec，跑一遍要 30 秒，代价不值）。
+- `ARCHITECTURE.md` §5、§9 补了上面这些不变式。
+
 - 待决：LAN 宿主是否改为「有房间需要分享时才监听 0.0.0.0」，或增加一个开关（来自 A4）。
 - 待决：本机投影是否改为只带当前房间的完整消息（来自 D2，涉及客户端契约）。

@@ -162,6 +162,14 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
 
   /** sessionId → 正在生成的草稿。只在内存，不落库、不进历史；跑完由正式消息取代。 */
   const streams = new Map()
+  /**
+   * roomId → 这一刻正在被驱动的 sessionId。
+   *
+   * 房间工具 ask 要判一件事：调用它的会话，是不是正被这间屋的这一轮驱动着。
+   * 如果是，等回复就是等自己 —— 那句「轮到你」只会排进 pending，而当前这一轮又卡在
+   * 这次工具调用上，只能靠超时解开（实测最长卡满 180 秒，最后一句话也没有）。
+   */
+  const driving = new Map()
 
   function beginStream(sessionId, name, roomId) {
     if (!sessionId) return
@@ -281,6 +289,7 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
       return
     }
     const driveSession = !remote ? speakerBot?.sessionId : null
+    if (driveSession) driving.set(roomId, driveSession)
     spoke.add(botId)
     budget.left -= 1
     setActivity(roomId, { speaking: [...(store.inspect((state) => getRoom(state, roomId)?.activity?.speaking) ?? []), bot.name] })
@@ -331,13 +340,13 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
           await runner.say(
             { id: speakerBot.id, sessionId: speakerBot.sessionId, cwd: speakerBot.cwd ?? undefined, external: true },
             prompt,
-            { signal: controller.signal, waitIdleFirst: true },
+            { signal: controller.signal },
           )
         ).text
       } else {
         text = (await runner.say({ ...speakerBot, cwd: speakerBot.cwd ?? undefined }, prompt, { signal: controller.signal })).text
       }
-      complete(roomId, directoryBot, botId, text)
+      complete(roomId, directoryBot, botId, text, token)
       const fresh = roomOrFail(roomId)
       const created = fresh.messages.at(-1)
       // 这条回复里 @ 了谁：决定要不要继续接力。
@@ -374,6 +383,7 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
       }
       postTurnFailure(roomId, bot, String(error?.code ?? error?.message ?? error))
     } finally {
+      if (driveSession && driving.get(roomId) === driveSession) driving.delete(roomId)
       if (driveSession) endStream(driveSession)
       // 只清自己那一个：用户停下之后紧接着开的新一轮有它自己的 controller，
       // 旧回合收尾时不能把新回合的「停」按钮弄哑。
@@ -436,7 +446,15 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
     })
   }
 
-  function complete(roomId, directoryBot, memberId, text) {
+  function complete(roomId, directoryBot, memberId, text, token) {
+    /**
+     * 用户按过「停下这一轮」之后，旧回合才跑完：这句话不属于现在这一轮（可能已经开了新的一轮，
+     * 甚至屋子被清空了）。落进房间就是「停了还在说」，清空之后又冒出来一句更莫名其妙。
+     */
+    if (token !== undefined && epochs.get(roomId) !== token) {
+      log('turn_result_discarded', { roomId, memberId })
+      return
+    }
     store.commit((state) => {
       const room = getRoom(state, roomId)
       if (!room) return
@@ -459,19 +477,42 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
    * token 只有在「收尾的确实还是当前这一轮」时才动手：用户点过「停下」之后
    * 旧回合才姗姗收尾，不能把已经接手的新回合一起收掉。
    */
-  function settle(roomId, { drain = false, token } = {}) {
+  function settle(roomId, { drain = false, token, spoke = null } = {}) {
     if (token !== undefined && epochs.get(roomId) !== token) return
     epochs.delete(roomId)
     setActivity(roomId, null)
     running.delete(roomId)
-    if (drain) drainPending(roomId)
+    if (drain) drainPending(roomId, spoke)
   }
 
   function queuePending(roomId, messageId) {
     const list = pending.get(roomId) ?? []
     if (!list.includes(messageId)) list.push(messageId)
-    if (list.length > PENDING_LIMIT) list.splice(0, list.length - PENDING_LIMIT)
+    if (list.length > PENDING_LIMIT) {
+      const dropped = list.splice(0, list.length - PENDING_LIMIT)
+      // 攒不下就真的不会有人回那些话。静默丢掉等于「说了没人理」，得在屋里说一句。
+      notePendingDropped(roomId, dropped.length)
+    }
     pending.set(roomId, list)
+  }
+
+  /** 攒的话太多、最早那几条排不上了：说清发生了什么，别让人以为 agent 不理人。 */
+  function notePendingDropped(roomId, count) {
+    const room = store.inspect((state) => getRoom(state, roomId))
+    if (!room) return
+    const who = room.members.find((member) => member.id === room.ownerId) ?? room.members.find((member) => member.kind === 'human')
+    if (!who) return
+    store.commit((state) => {
+      const row = getRoom(state, roomId)
+      if (!row) return
+      postMessage(state, {
+        roomId,
+        authorId: who.id,
+        text: `（这一轮还在跑，攒着的话太多，最早的 ${count} 条没排上：可以再发一次，或等这一轮结束后点「全员一轮」。）`,
+        status: 'notice',
+      })
+    })
+    log('pending_dropped', { roomId, count })
   }
 
   function takePending(roomId) {
@@ -483,13 +524,18 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
   }
 
   /** 这一轮结束了，把排在后面的人消息依次接上。 */
-  function drainPending(roomId) {
+  function drainPending(roomId, spoke = null) {
     for (;;) {
       if (running.has(roomId)) return
       const next = takePending(roomId)
       if (!next) return
       try {
-        if (start({ roomId, messageId: next })) return
+        // 只对**本轮里 agent 自己用工具发的**那句话跳过已发言的人：
+        // 那种「A 用工具 @B、A 的回复里也 @B」才是同一件事说两遍。
+        // 人在这期间插的话点名了谁，就必须照样叫谁 —— 那是新的一件事。
+        const pendingRow = store.inspect((state) => getRoom(state, roomId)?.messages.find((row) => row.id === next))
+        const skip = pendingRow && pendingRow.authorKind !== 'human' ? spoke : null
+        if (start({ roomId, messageId: next, skip })) return
       } catch (error) {
         // 房间被解散之类：这条就没地方可说了，丢掉继续看下一条。
         log('pending_failed', { roomId, error })
@@ -498,7 +544,7 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
   }
 
   /** 按当前规则决定「这条人消息该谁说话」。没人要说话返回 false。 */
-  function start({ roomId, messageId }) {
+  function start({ roomId, messageId, skip = null }) {
     const room = roomOrFail(roomId)
     const message = room.messages.find((row) => row.id === messageId)
     if (!message) return false
@@ -519,7 +565,9 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
     const now = Date.now()
     const recent = dispatched.get(roomId) ?? new Map()
     for (const [key, at] of recent) if (now - at > DISPATCH_TTL) recent.delete(key)
-    const fresh = queue.filter((member) => !recent.has(message.id + '|' + member.id))
+    // 本轮已经说过话的人不再派发：agent 在回合里用工具 @ 了 B、自己的回复里又 @ 了 B 时，
+    // 同一件事会被答两遍（一次在接力里，一次在收尾的 drain 里）。
+    const fresh = queue.filter((member) => !recent.has(message.id + '|' + member.id) && !skip?.has(member.id))
     if (!fresh.length) {
       log('duplicate_dispatch_skipped', { roomId, messageId: message.id })
       return false
@@ -647,7 +695,7 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
         }
         postStallNotice(roomId, stall, cap, token)
       } finally {
-        settle(roomId, { drain: true, token })
+        settle(roomId, { drain: true, token, spoke })
       }
     })().catch((error) => {
       // 收尾交给上面的 finally：这里只管把错误记下来，别再把可能已经接手的新回合收一遍。
@@ -668,11 +716,22 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
     pending.delete(roomId)
     autoRounds.delete(roomId)
     escalated.delete(roomId)
+    dispatched.delete(roomId)
     stop(roomId)
   }
 
+  /** 这间屋此刻有没有一轮在跑（房间工具的 ask 靠它决定要不要等）。 */
+  function isBusy(roomId) {
+    return running.has(roomId)
+  }
+
+  /** 这个会话现在是不是正被这间屋的这一轮驱动着。 */
+  function isDriving(roomId, sessionId) {
+    return Boolean(sessionId) && driving.get(roomId) === sessionId
+  }
+
   return {
-    afterHumanMessage, runRound, retryBot, stop, buildPrompt, forget, beginStream, pushStream, endStream,
+    afterHumanMessage, runRound, retryBot, stop, buildPrompt, forget, beginStream, pushStream, endStream, isBusy, isDriving,
     buildFacts: (args) => promptFactsFor(args),
     promptFromFacts,
   }

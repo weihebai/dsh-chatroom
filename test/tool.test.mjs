@@ -246,7 +246,7 @@ test('镜像房间：notify 走局域网 silent', async () => {
   assert.equal(sent[0].authorBotId, 'bot_backend')
 })
 
-test('发言调度：被 @ 的外部成员走它自己的会话，先等空闲再递话', async () => {
+test('发言调度：被 @ 的外部成员走它自己的会话（等空闲由 turn.js 负责）', async () => {
   const store = fakeStore()
   const room = createRoom(store.state, { name: '联调' })
   const external = addMember(store.state, {
@@ -263,11 +263,11 @@ test('发言调度：被 @ 的外部成员走它自己的会话，先等空闲�
   }
   assert.equal(seen.length, 1)
   assert.equal(seen[0].bot.sessionId, 'sess-back')
-  assert.equal(seen[0].options.waitIdleFirst, true)
+  assert.deepEqual(Object.keys(seen[0].options), ['signal'], 'speaker 只传中止信号，等空闲在 turn.js 里无条件做')
   assert.equal(store.state.rooms[0].messages.at(-1).authorId, external.id)
 })
 
-test('发言调度：external 目录行也先等空闲再递话', async () => {
+test('发言调度：external 目录行也走它自己的会话', async () => {
   const store = fakeStore()
   const room = createRoom(store.state, { name: '联调' })
   const bot = { id: 'bot_ext', name: '后端', role: '', sessionId: 'sess-back', external: true, cwd: null, createdAt: '', lastError: null, lastSpokeAt: null }
@@ -282,7 +282,7 @@ test('发言调度：external 目录行也先等空闲再递话', async () => {
   }
   assert.equal(seen.length, 1)
   assert.equal(seen[0].target.id, 'bot_ext')
-  assert.equal(seen[0].options.waitIdleFirst, true)
+  assert.deepEqual(Object.keys(seen[0].options), ['signal'])
   assert.equal(store.state.rooms[0].messages.at(-1).authorId, member.id)
 })
 
@@ -430,4 +430,42 @@ test('同一 agent 在两个房间绑定互不影响；再次发送可切换绑�
   assert.notEqual(ma.sessionBound, true)
   assert.equal(mb.sessionId, 'project-b')
   assert.equal(bot.sessionId, initial)
+})
+
+/**
+ * 房间正忙的时候，ask 不能等。
+ *
+ * 被房间派发起来的 agent 在回合里用工具 ask 同屋另一个 agent，是常态。等的話就是等自己：
+ * 那句话会进 pending，而 pending 要等当前这一轮收尾才处理，当前这一轮又卡在这次工具调用上。
+ * 只能靠超时解开 —— 实测最长卡满 180 秒，最后连一句回复都没有。
+ *
+ * 现在：房间在跑一轮时，ask 把消息发进房间就返回，说明「这一轮结束后它会接到」。
+ */
+test('ask：房间正在跑一轮时不等回复，立刻返回并说清原因', async () => {
+  const store = fakeStore()
+  const room = createRoom(store.state, { name: '忙屋' })
+  addLocalAgent(store, room, 'backend-dev', 'bot_backend')
+  addLocalAgent(store, room, 'frontend-dev', 'bot_frontend')
+  const runtime = {
+    store,
+    lan: null,
+    speaker: {
+      isBusy: () => true,
+      afterHumanMessage() {},
+    },
+  }
+  const tool = createChatroomTool(runtime)
+  const started = Date.now()
+  const result = await tool.execute(
+    { action: 'ask', room: '忙屋', as: 'backend-dev', to: ['frontend-dev'], text: '接口好了', timeoutSec: 30 },
+    { agent: { id: 'sess-mine' } },
+  )
+  const spent = Date.now() - started
+  assert.ok(spent < 1000, `不该等满 timeoutSec，实际用了 ${spent}ms`)
+  assert.match(result.message, /这一轮还在跑/)
+  // 消息照样进了房间：等这一轮结束，它会按 pending 被处理
+  assert.ok(
+    store.state.rooms[0].messages.some((message) => message.text.includes('接口好了')),
+    '消息本身要发进房间，不是悄悄丢掉',
+  )
 })
