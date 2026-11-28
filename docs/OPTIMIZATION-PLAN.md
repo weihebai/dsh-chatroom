@@ -567,5 +567,41 @@ E4 是改动面最大的一步，放在最后做。做之前确认 C、D 节已�
   而这个桩里 `useEffect` 是空实现，所以**没有自动用例**，需要人工在 GUI 里点一遍
   （`/todo` 那条验收建议照这个顺序：A 屋点解散 → 切 B 屋 → 检查确认框已消失）。
 
+### C2（已完成）
+
+九个子项逐条：
+
+1. **旧快照不回退**：`applySnapshot` 比较 `revision`，比当前小的直接丢（command 回执与长轮询是两条
+   并发通道，后发先到很正常）。
+2. **翻页不串房**：`loadOlder` / `fillSeam` 的回程都用**当前**的 `ui.older` 合并，并且
+   `roomId` 对不上就丢掉结果（不再用发请求那一刻的闭包）。
+3. **流式增长跟着滚**：跟随判断里加了 `activity.streaming.text.length`；浮窗的 `scrollKey`
+   也带上它。
+4. **标题只跟未读走**：每次都读当前 `document.title`、剥掉自己加的前缀再拼，不再记住
+   `baseTitle`（宿主改标题后不会被下一次 store 变化改回去）；未读数没变就不动标题。
+5. **规则数字框**：抽了 `RuleNumber`（本地 state，失焦/回车提交，`clampRuleInt` 夹在 min..max，
+   回车前先过 `imePicking`）—— 以前每敲一个键发一次 RPC，清空时发 0。
+6. **已读与提醒的可见性**：浮窗在标签页不可见时不再清未读；`pickNotice` 跳过「面板正显示且
+   页面可见」的那间屋，不再给自己正在看的房间弹提醒。
+7. **错误与断线**：长轮询失败置 `offline` 并显示「连接中断，正在重连…」（连上自动撤掉）；
+   首屏失败给重试按钮；`onCreate`/`onActivate`/`onRound`/`onRules`/`onRemove`/`onPickAgent`
+   都补了 `.catch`。
+8. **`renderInline` 的 key** 带上 `lineIndex`，多行消息不再撞 key。
+9. **清理**：`store.stop()` 会 abort 在飞的长轮询（`abortSignal` 合并超时与取消）；`InviteBar`
+   的「已复制」定时器、成员栏拖动的 window 监听都在卸载时清掉；面板挂载不再重复打一次
+   `refresh`；`@` 收集改成「名字长的先匹配 + 边界字符」，`@张三丰` 不会再把「张三」算上。
+
+测试：新增 `test/client-state.test.mjs`（4 条）：旧快照不回退（真跑 store）；另外三条是
+源码结构断言（手写 bundle 没有可单独 import 的内部函数，沿用 `protocol.test.mjs` 对客户端
+源码做正则校验的做法）—— 数字框只在 `RuleNumber` 里且提交走 onBlur；断线提示与
+`watchCancel.abort()`；首屏重试。已确认四条在旧 `lib/client.js` 上全部失败。
+
+**需要人工在 GUI 里验证的**（桩里 `useEffect` 是空实现、也没有真实布局）：
+- 流式回复变长时消息区确实往下滚（面板与浮窗）；
+- 标签页切后台再回来，标题前缀与未读一致；
+- 在 A 屋时 A 屋来新消息不弹 toast，B 屋来才弹；
+- 数字框输入 12 只发一次请求、清空后失焦回到合法值；
+- 打字时 MessageRow 不重渲染（D1 也会用到这条）。
+
 - 待决：LAN 宿主是否改为「有房间需要分享时才监听 0.0.0.0」，或增加一个开关（来自 A4）。
 - 待决：本机投影是否改为只带当前房间的完整消息（来自 D2，涉及客户端契约）。
