@@ -4,6 +4,7 @@ import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { apply } from '../src/host/plugin.js'
+import { createGate } from '../src/host/guard.js'
 import { validateState } from '../src/host/state.js'
 import { call, fakeCtx, until } from './helpers/fake-ctx.mjs'
 
@@ -264,6 +265,59 @@ test('加入方侧：默认只读拒掉远端派发，改成完全授权能跑�
   } finally {
     await disposeAll(guest, host)
   }
+})
+
+test('加入方侧：授权卡上给人看的就是执行时递进去的那一份提示词', async () => {
+  const { host, guest, roomId } = await pair({
+    hostReply: '宿主这边。',
+    guestReply: '照做了。',
+  })
+  try {
+    await command(guest, 'auth.set', { level: 'ask' })
+    // 正文长一点：提示词的可读部分（要处理的原文）在尾部，卡上不能只剩开头。
+    const ask = '@阿甲 把这份需求读一遍：' + '条目要逐条核对；'.repeat(20)
+    await command(host, 'msg.send', { roomId, text: ask })
+
+    const card = await until(
+      async () => {
+        const view = await snapshot(guest)
+        return view.approvals[0] ?? null
+      },
+      { label: '加入方侧弹出待授权' },
+    )
+    await command(guest, 'auth.answer', { id: card.id, allow: true })
+    const ran = await until(async () => guest.prompts[0] ?? null, { label: '加入方开始执行' })
+
+    // 这一条是重点：人点「允许」时看见的字符串，必须就是递进 agent 的那一个。
+    // 以前卡片用的是宿主发来的 prompt，执行时又拿 facts 在本机重算一遍，两者并不相同。
+    assert.equal(card.prompt, ran.text, '卡片展示的提示词和执行时用的必须是同一段')
+    // 顺带确认这一份确实是「本机重算」的那份：宿主视角会把加入方的人和 agent 标成从 LAN 进来，
+    // 而卡片上写的是执行方自己拼出来的成员表。
+    assert.match(card.prompt, /成员（谁在哪台机器）/)
+    assert.equal(card.agentName, '阿甲')
+  } finally {
+    await disposeAll(guest, host)
+  }
+})
+
+test('授权卡的超长提示词：截断要说出来，不能让人批准自己没读到的部分', async () => {
+  const store = {
+    revision: 0,
+    state: { auth: { level: 'ask' } },
+    commit(mutate) {
+      mutate(this.state)
+      this.revision += 1
+    },
+    subscribe: () => () => {},
+  }
+  const gate = createGate({ store })
+  const long = 'x'.repeat(9000)
+  const waiting = gate.check({ agentName: '阿甲', prompt: long })
+  const card = gate.list()[0]
+  assert.ok(card.prompt.startsWith('x'.repeat(100)), '正文要保留')
+  assert.match(card.prompt, /提示词过长/, '截断了就要在正文里说清楚')
+  gate.answer({ id: card.id, allow: false })
+  await waiting
 })
 
 test('授权档位落盘：重启之后还是上次选的档；老 state.json 没这一项时按只读', async () => {

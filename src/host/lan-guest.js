@@ -479,6 +479,18 @@ export function createLanGuest({ store, runner, gate = null, log = () => {} } = 
     }
     const runtime = runtimes.get(record.id)
     /**
+     * 这一轮递进 agent 的提示词，**只在这里算一次**。
+     *
+     * 以前授权卡片上给人看的是宿主发来的 `assignment.prompt`，真正执行时又用
+     * `assignment.facts` 在本机重算了一遍 —— 批准的和跑的不是同一段。这既是一处
+     * 「看着无害、实际另有所指」的口子（能冒充宿主的人可以在 prompt 里放一段无害文本、
+     * 在 facts 里放真实指令），也本来就不同：宿主按它的视角渲染成员在哪台机器，
+     * 本机重算的才是「谁在这台机器上」。
+     *
+     * 所以先算，再把同一个变量交给授权卡和执行。旧宿主不带 facts，退回它给的整段。
+     */
+    const prompt = assignment.facts ? promptFromFacts(assignment.facts, { selfKey: record.peerId }) : assignment.prompt
+    /**
      * 本机授权：这条是别的机器派过来的，执行前按本机档位决定。
      *
      * 这一道不能省。host 那边发过来的是 prompt 全文，而本机 agent 用的是本机配置的
@@ -501,7 +513,8 @@ export function createLanGuest({ store, runner, gate = null, log = () => {} } = 
         roomId: record.localRoomId,
         roomName: room?.name ?? '',
         agentName: bot.name,
-        prompt: assignment.prompt,
+        // 卡片上显示的就是下面 runner.say 用的那一份，不是宿主发来的原文。
+        prompt,
         from: assignment.from,
         signal: runtime?.controller?.signal ?? null,
       })
@@ -522,9 +535,6 @@ export function createLanGuest({ store, runner, gate = null, log = () => {} } = 
       const room = store.state.rooms.find((row) => row.id === record.localRoomId)
       const bound = room?.members.find((member) => member.botId === assignment.agentId && member.origin?.kind === 'local' && member.sessionBound === true)
       const sessionBot = bound ? { ...bot, sessionId: bound.sessionId, external: bound.external === true } : bot
-      // 提示词在本机拼：成员「本机/宿主」按这台机器算，不依赖宿主视角；
-      // 旧宿主没有 facts 时退回它给的整段 prompt。
-      const prompt = assignment.facts ? promptFromFacts(assignment.facts, { selfKey: record.peerId }) : assignment.prompt
       beat = setInterval(() => {
         postJson(
           `${baseUrl(record.host, record.port)}/lan/hold`,

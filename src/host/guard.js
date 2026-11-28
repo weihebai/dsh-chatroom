@@ -24,8 +24,22 @@ import { newId } from './state.js'
 export const LEVELS = ['readonly', 'ask', 'full']
 export const DEFAULT_LEVEL = 'readonly'
 
-/** 卡片里最多展示多少字原文：够看清对方要它做什么，又不至于把一行正文塞爆。 */
-const PROMPT_SHOWN = 2000
+/**
+ * 卡片里最多展示多少字原文。
+ *
+ * 这不是「排版上限」：正文那块本来就是 max-height + overflow 的滚动区。它只防住
+ * 「有人把一段超长文本塞进 facts」把快照撑大。所以取值远大于正常提示词（构成上
+ * 顶天几千字），并在真的截断时把这件事写在正文里 —— 人批准的是他要看见的那一段，
+ * 悄悄砍掉尾巴等于让他批准自己没读到的部分。
+ */
+const PROMPT_SHOWN = 8000
+
+/** 展示用的原文：正常长度原样给出，超长才截，并明说截了多少。 */
+function shownPrompt(prompt) {
+  const text = String(prompt ?? '')
+  if (text.length <= PROMPT_SHOWN) return text
+  return `${text.slice(0, PROMPT_SHOWN)}\n…（提示词过长，以上是前 ${PROMPT_SHOWN} 字，还有 ${text.length - PROMPT_SHOWN} 字未显示）`
+}
 
 export function normalizeLevel(value) {
   return LEVELS.includes(value) ? value : DEFAULT_LEVEL
@@ -75,7 +89,7 @@ export function createGate({ store, notify = () => {}, log = () => {} } = {}) {
       fromMachine: row.from?.machine ?? '',
       fromKind: row.from?.kind === 'bot' ? 'bot' : 'human',
       asked: row.from?.text ?? '',
-      prompt: row.prompt.slice(0, PROMPT_SHOWN),
+      prompt: shownPrompt(row.prompt),
       createdAt: row.createdAt,
       deadline: row.deadline,
       level: row.level,
