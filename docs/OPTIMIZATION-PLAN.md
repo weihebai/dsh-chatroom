@@ -427,5 +427,16 @@ E4 是改动面最大的一步，放在最后做。做之前确认 C、D 节已�
   一直失败 → 只记 `state_save_retry`/`state_save_failed`、`flush()` 正常返回、不炸进程。
   已确认两条在旧实现上失败。
 
+### B3（已完成）
+
+- `pushStream` / `endStream` 改成「直接改 `store.state` + `store.notify()`」，不再 `commit`：
+  以前每 250ms 一次 commit，每次排一遍整份 `state.json`（最多 4000 条 × N 间屋）的写盘，
+  而这份草稿本来就不该落库。
+- 序列化用 replacer 跳过 `activity`；`validateState` 读入时把每间屋的 `activity` 置 null
+  （旧版本写下的存档也一并兜住）—— 否则重启后界面会一直显示「某某正在发言」，进程里却没有
+  对应的回合去收尾。
+- 新增两条测试：`test/escalate.test.mjs`「20 次 delta 只 notify、0 次 commit」、
+  `test/state.test.mjs`「文件里没有 activity，重开为 null」。已确认两条在旧实现上失败。
+
 - 待决：LAN 宿主是否改为「有房间需要分享时才监听 0.0.0.0」，或增加一个开关（来自 A4）。
 - 待决：本机投影是否改为只带当前房间的完整消息（来自 D2，涉及客户端契约）。

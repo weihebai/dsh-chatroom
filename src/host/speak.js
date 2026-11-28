@@ -172,13 +172,19 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
     const live = streams.get(sessionId)
     if (!live) return
     streams.delete(sessionId)
-    store.commit((state) => {
-      const room = getRoom(state, live.roomId)
-      if (!room || !room.activity) return
-      const next = { ...room.activity }
-      delete next.streaming
-      room.activity = Object.keys(next).length ? next : null
-    })
+    // 与 pushStream 同一条规矩：activity 只在内存里。commit 会排一次全量写盘，而这份东西
+    // 根本不进 state.json（见 state.js 的序列化），走 notify 就够了。
+    clearStreaming(live.roomId)
+    store.notify()
+  }
+
+  /** 把房间上的流式草稿抹掉（还回来的 speaking 等其它字段留着）。 */
+  function clearStreaming(roomId) {
+    const room = getRoom(store.state, roomId)
+    if (!room || !room.activity) return
+    const next = { ...room.activity }
+    delete next.streaming
+    room.activity = Object.keys(next).length ? next : null
   }
 
   /** 收一个 text-delta：攒着，最多 250ms 往房间推一次，别把长轮询刷爆。 */
@@ -189,11 +195,13 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
     const now = Date.now()
     if (now - live.at < 250) return
     live.at = now
-    store.commit((state) => {
-      const room = getRoom(state, live.roomId)
-      if (!room) return
-      room.activity = { ...(room.activity ?? {}), streaming: { name: live.name, text: live.text } }
-    })
+    // 草稿只活在内存里：直接改 state 再 notify，不走 commit。
+    // 走 commit 的代价是每 250ms 排一次全量写盘（整份 state.json，最多 4000 条 × N 间屋），
+    // 而 activity 本来就不该落盘 —— 一次流式回复能白写几十遍同样的文件。
+    const room = getRoom(store.state, live.roomId)
+    if (!room) return
+    room.activity = { ...(room.activity ?? {}), streaming: { name: live.name, text: live.text } }
+    store.notify()
   }
 
   /**

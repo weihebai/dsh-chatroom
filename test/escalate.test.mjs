@@ -226,3 +226,43 @@ test('派发只传事实，由执行方自己拼提示词（加入方视角正�
   const hostView = speaker.promptFromFacts(facts, { selfKey: 'host' })
   assert.match(hostView, /宿主agent（agent，本机/)
 })
+/**
+ * 流式草稿不能每次 delta 都 commit。
+ *
+ * commit 会排一次「整份 state.json 全量写盘」，而一次回复的流式 delta 是几百个、
+ * 每 250ms 至少推一次 —— 走 commit 就是几秒钟里反复重写同一个文件（屋里 4000 条 × N 间屋）。
+ * 草稿本来也不该落盘，所以它只改内存 + notify（叫醒界面），不 commit。
+ */
+test('流式草稿只 notify 不 commit：一次回复不该反复重写 state.json', async () => {
+  const state = emptyState()
+  let commits = 0
+  let notifies = 0
+  const store = {
+    state,
+    commit(mutate) {
+      commits += 1
+      const result = mutate(state)
+      state.revision += 1
+      return result
+    },
+    notify() {
+      notifies += 1
+      state.revision += 1
+    },
+    inspect(read) {
+      return read(state)
+    },
+  }
+  const room = createRoom(state, { name: '流式草稿' })
+  const speaker = createSpeaker({ store, runner: { async say() { return { text: '' } } } })
+  speaker.beginStream('sess-stream', '阿甲', room.id)
+  // 20 次 delta，间隔 40ms：跨过 250ms 的节流窗口，真的会推好几次
+  for (let i = 0; i < 20; i += 1) {
+    speaker.pushStream('sess-stream', '字')
+    await new Promise((resolve) => setTimeout(resolve, 40))
+  }
+  speaker.endStream('sess-stream')
+
+  assert.ok(notifies >= 2, `推草稿要叫醒界面，实际只 notify 了 ${notifies} 次`)
+  assert.equal(commits, 0, `推草稿不该 commit（那会排一次全量写盘），实际 ${commits} 次`)
+})

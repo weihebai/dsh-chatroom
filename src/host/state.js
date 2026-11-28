@@ -66,6 +66,12 @@ export function validateState(value) {
     delete bot.colorPicked
   }
   for (const room of value.rooms) {
+    /**
+     * activity 是「此刻谁在发言 / 正在打字的草稿」，纯瞬时事实：重启之后那一轮早就不在了，
+     * 留着只会让界面一直显示「某某正在发言」而永远等不到收尾（进程里已经没有对应回合）。
+     * 落盘时也排除了它（见 Store#save 的 replacer），这里再兜一次旧版本写下的存档。
+     */
+    if (room && typeof room === 'object') room.activity = null
     if (!room || !Array.isArray(room.members)) continue
     const used = new Set()
     for (const member of room.members) {
@@ -203,7 +209,7 @@ export class Store {
      * 缩进也去掉：这份东西没人读，只有 JSON.parse 读；每多一个空格都是白写的字节。
      */
     const write = async () => {
-      const body = JSON.stringify(this.#state)
+      const body = JSON.stringify(this.#state, (key, value) => (key === 'activity' ? undefined : value))
       const tmp = `${this.#file}.tmp`
       const handle = await this.#fs.open(tmp, 'w')
       try {

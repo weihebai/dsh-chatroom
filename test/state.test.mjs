@@ -233,3 +233,32 @@ test('一直写不进去也不炸进程：重试到上限后只记日志、flush
   assert.ok(logs.includes('state_save_failed'), '最终失败要留下一条明确的日志')
   await store.close()
 })
+
+test('activity 不落盘：文件里没有它，重开时是 null（不会一直显示「正在发言」）', async () => {
+  const dir = await tempDir()
+  const store = await Store.open(dir)
+  let roomId = null
+  store.commit((draft) => {
+    roomId = createRoom(draft, { name: '瞬时状态' }).id
+    addMember(draft, {
+      roomId,
+      member: { id: 'm_live', kind: 'bot', name: '阿甲', botId: 'bot_live', sessionId: 's_live' },
+    })
+    const room = getRoom(draft, roomId)
+    room.activity = {
+      speaking: { m_live: { name: '阿甲', at: new Date().toISOString() } },
+      streaming: { name: '阿甲', text: '半句话' },
+    }
+  })
+  await store.flush()
+
+  const raw = await readFile(join(dir, 'state.json'), 'utf8')
+  assert.ok(!raw.includes('streaming'), '流式草稿不该出现在 state.json 里')
+  assert.ok(!raw.includes('"activity"'), 'activity 整个字段都不该落盘')
+  assert.match(raw, /瞬时状态/, '除了 activity，别的东西照旧要写进去')
+
+  await store.close()
+  const again = await Store.open(dir)
+  assert.equal(getRoom(again.state, roomId).activity, null, '重开之后不该还挂着「正在发言」')
+  await again.close()
+})
