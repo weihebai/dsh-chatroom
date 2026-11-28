@@ -720,3 +720,28 @@ test('LAN 署名：authorBotId 只能署自己报备过的 agent；silent 只落
     await guest.dispose()
   }
 })
+
+/**
+ * 投影里的代码指纹不能停在「模块加载那一刻」。
+ *
+ * `status()` 以前直接用了 `code` 这个冻结快照：它的 `appliedAt` 是模块求值时拍的，
+ * 而 `appliedAt` 的本意是「插件最近一次被装载/重载的时间」（热重载会往前走）。
+ * 于是界面上那句「跑的是不是当前代码」永远停在最开始的那一刻，看不出换没换过。
+ */
+test('快照里的代码指纹跟着最近一次装载走（不是模块加载那一刻的快照）', async () => {
+  const host = await boot('host-stamp')
+  try {
+    const { markApplied } = await import('../src/host/code.js')
+    const before = (await snapshot(host)).lan.code
+    assert.ok(before?.appliedAt, '投影里要带代码指纹')
+
+    const at = markApplied()
+    // codeStatusCached 有 1 秒窗口：等过去再看，才是「重新看过磁盘」的那份。
+    await new Promise((resolve) => setTimeout(resolve, 1200))
+    const after = (await snapshot(host)).lan.code
+    assert.equal(after.appliedAt, at, '快照要反映最近一次装载')
+    assert.notEqual(after.appliedAt, before.appliedAt)
+  } finally {
+    await host.dispose().catch(() => {})
+  }
+})

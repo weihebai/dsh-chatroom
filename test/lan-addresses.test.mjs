@@ -64,3 +64,42 @@ test('本机真实网卡表：虚拟网卡不会排在真实网卡前面', () =>
     'APIPA 不该出现在候选里',
   )
 })
+
+/*
+ * 对方地址怎么解析。
+ *
+ * 邀请条上抄来的多半是 IPv4 + 端口，但填自己的人会填错、也会填 IPv6：
+ * `fe80::1` 以前会被拆成 host=`fe80:` port=`1`，然后一路走到 fetch failed；
+ * `10.0.0.2:99999` 也一样 —— 越界端口能通过校验，报错却看不出所以然。
+ */
+test('地址解析：IPv4 / 主机名 / 带端口 / 裸 IPv6 / 方括号 IPv6', async () => {
+  const { parseTarget, baseUrl } = await import('../src/host/lan.js')
+
+  assert.deepEqual(parseTarget('127.0.0.1'), { host: '127.0.0.1', port: 4399 })
+  assert.deepEqual(parseTarget('127.0.0.1:5000'), { host: '127.0.0.1', port: 5000 })
+  assert.deepEqual(parseTarget('my-machine:5000'), { host: 'my-machine', port: 5000 })
+  assert.deepEqual(parseTarget('http://10.0.0.2:5000/'), { host: '10.0.0.2', port: 5000 })
+
+  // 端口参数优先于地址里写的那个
+  assert.deepEqual(parseTarget('10.0.0.2:5000', 7000), { host: '10.0.0.2', port: 7000 })
+
+  // 裸 IPv6：整段都是地址，不能按「最后一个冒号」切开
+  assert.deepEqual(parseTarget('fe80::1'), { host: 'fe80::1', port: 4399 })
+  assert.deepEqual(parseTarget('[fe80::1]:9000'), { host: 'fe80::1', port: 9000 })
+  assert.deepEqual(parseTarget('[::1]'), { host: '::1', port: 4399 })
+
+  // URL 里的 IPv6 必须带方括号
+  assert.equal(baseUrl('fe80::1', 4399), 'http://[fe80::1]:4399')
+  assert.equal(baseUrl('10.0.0.2', 4399), 'http://10.0.0.2:4399')
+})
+
+test('地址解析：端口越界要当场说清，不能一路传到 fetch 才炸', async () => {
+  const { parseTarget } = await import('../src/host/lan.js')
+  for (const [host, port] of [['10.0.0.2:99999'], ['10.0.0.2', 99999], ['10.0.0.2', 0], ['10.0.0.2', -1]]) {
+    assert.throws(
+      () => parseTarget(host, port),
+      (error) => error.code === 'bad_port',
+      `${host} ${port ?? ''} 应当报 bad_port`,
+    )
+  }
+})

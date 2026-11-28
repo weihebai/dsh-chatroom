@@ -525,5 +525,28 @@ E4 是改动面最大的一步，放在最后做。做之前确认 C、D 节已�
   我按「并发领取」改了加入方（防御性的，等宿主以后并行派发时不用再改），但**没有**
   为它编一条测试，因为现在构造不出「同一 peer 两条同时挂着」的真实场景。
 
+### B8（已完成）
+
+- **resume 失败也能自己爬起来**：`resume()` 改成并行恢复，且握手失败时也 `start(record.id)`
+  —— 循环里的 `peer_unknown` / 网络错误会重试。两条循环的固定 1.5 秒重试改成
+  1.5s→3s→…→30s 退避（`nextDelay`），真掉线的链路很快安静下来。
+- **自动重连不切视图**：`upsertMirror(..., { activate })`，只有用户主动 `join` 传 true。
+- **旧快照丢弃**：`fresher(linkId, snapshot, { reset })`，比上次小的 `revision` 直接丢；
+  join / rejoin 用 `reset: true` 重新起算。`runtime.snapshotRevision` 只在内存里。
+- **端口占用自动重试**：`EADDRINUSE` 之后每 10 秒重试（`DSH_CHATROOM_LISTEN_RETRY_MS`
+  可压短），`stop()` 清掉重试定时器。
+- **`status()` 的代码指纹**改成 `codeStatusCached()`：以前用的是模块加载那一刻的 `code` 常量，
+  热重载之后界面上的 `appliedAt` 永远不动。
+- **`parseTarget` 认 IPv6**：裸 `fe80::1`、`[fe80::1]:4399` 都对；端口限定 1–65535，
+  越界报 `bad_port`；`baseUrl` 给 IPv6 补方括号。
+- 测试：
+  - `test/lan-addresses.test.mjs` +2（地址解析、端口越界）；
+  - `test/lan-restart.test.mjs` +1（宿主未起时桌面端先起：自己连上 + 视图不被切走）；
+  - `test/lan-port-busy.test.mjs` +1（端口腾出来后自己起来）；
+  - `test/lan.test.mjs` +1（快照里的代码指纹跟着 `markApplied` 走）。
+  已确认这 5 条在旧实现上全部失败。
+- **未测的一项**：「丢掉旧 revision 快照」。`applyRemote` 只在内部被长轮询/回执调用，
+  测试里没法控制两份快照的到达顺序，所以只做了代码审查，没有用例。
+
 - 待决：LAN 宿主是否改为「有房间需要分享时才监听 0.0.0.0」，或增加一个开关（来自 A4）。
 - 待决：本机投影是否改为只带当前房间的完整消息（来自 D2，涉及客户端契约）。

@@ -321,3 +321,70 @@ test('关掉插件时还有一次握手在路上：不许留下未处理的拒�
     await host?.dispose().catch(() => {})
   }
 })
+
+/**
+ * 桌面端先起、宿主后起：加入方要自己连上，而且不许把人的视图切走。
+ *
+ * 两条都是「宿主人不在的时候」才会发生的事：
+ *   1. 起来那一刻宿主还没开（那台机器还没开机、或正在重启）—— 以前 resume 只把链接标成
+ *      离线就返回，两个轮询循环都没起，于是这条链接**永远不会再自己连上**，
+ *      用户只能手动重新加入一次。
+ *   2. 自动重连（rejoin / resume）不是「用户点了加入」。以前它会顺手把 activeRoomId 切到
+ *      那间镜像屋：宿主每重启一次，用户正在看的本机房间就被顶掉一次。
+ */
+test('宿主还没起来时加入方先起来：宿主上线后自己连上，且不切走正在看的房间', async () => {
+  const hostDir = await mkdtemp(join(tmpdir(), 'late-host-'))
+  const guestDir = await mkdtemp(join(tmpdir(), 'late-guest-'))
+  const envBackup = process.env.DSH_CHATROOM_PORT
+  const { side: firstHost, port } = await hostPort(hostDir, { reply: '宿主这边。' })
+  let host = firstHost
+  let guest = null
+  try {
+    process.env.DSH_CHATROOM_PORT = '0'
+    guest = await boot(guestDir, { reply: '客人这边。' })
+    // 加入方先有一间自己的屋子：这就是「用户正在看的房间」。
+    await command(guest, 'room.create', { name: '我自己的屋子' })
+    await command(guest, 'member.createBot', { roomId: (await snapshot(guest)).rooms[0].id, name: '阿乙' })
+    const hostRoom = await command(host, 'room.create', { name: '宿主那边' })
+    await command(guest, 'lan.join', {
+      host: '127.0.0.1',
+      port,
+      code: hostRoom.rooms[0].code,
+      machine: 'GUEST-LATE',
+    })
+    const ownRoomId = (await snapshot(guest)).rooms.find((room) => !room.remote)?.id
+    assert.ok(ownRoomId, '加入方应该还有自己那间屋子')
+    await command(guest, 'room.activate', { roomId: ownRoomId })
+
+    // 两边都关掉：模拟「桌面端重启时对面还没开」。
+    await guest.dispose()
+    guest = null
+    await host.dispose()
+
+    // 先起加入方（此时宿主不在）—— resume 会失败，但循环必须起来。
+    process.env.DSH_CHATROOM_PORT = '0'
+    guest = await boot(guestDir, { reply: '客人这边。' })
+    const offline = await snapshot(guest)
+    assert.equal(offline.rooms.filter((room) => room.remote).length, 1, '镜像房间还在（链接没被删）')
+
+    // 再把宿主按同一个端口起回来。
+    process.env.DSH_CHATROOM_PORT = String(port)
+    host = await boot(hostDir, { reply: '宿主这边。' })
+    assert.equal((await snapshot(host)).lan.serving, true)
+
+    const linked = await until(async () => {
+      const view = await snapshot(guest)
+      const link = (view.links ?? [])[0]
+      return link && link.status === 'online' ? link : null
+    }, { label: '加入方自己重新连上', timeoutMs: 20_000 })
+    assert.equal(linked.status, 'online')
+
+    const view = await snapshot(guest)
+    assert.equal(view.activeRoomId, ownRoomId, '自动重连不该把用户正在看的房间切走')
+  } finally {
+    if (guest) await guest.dispose().catch(() => {})
+    await host.dispose().catch(() => {})
+    if (envBackup === undefined) delete process.env.DSH_CHATROOM_PORT
+    else process.env.DSH_CHATROOM_PORT = envBackup
+  }
+})

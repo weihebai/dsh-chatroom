@@ -70,22 +70,55 @@ export function lanAddresses(nets = networkInterfaces()) {
   return out.map(({ address, name, virtual }) => ({ address, name, virtual }))
 }
 
+/**
+ * 「地址[:端口]」→ { host, port }。
+ *
+ * 三种写法都要认：
+ *   127.0.0.1:4399 / my-machine:4399 / [fe80::1]:4399 —— 带端口；
+ *   fe80::1 —— 裸 IPv6，整段都是地址（冒号多，不能按「最后一个冒号」切开）；
+ *   127.0.0.1 —— 只有地址，端口用默认值。
+ *
+ * 以前只认 `(.*):(\d{1,5})`：`fe80::1` 会被拆成 host=`fe80:` port=`1`，
+ * 而且 99999 这种越界端口能一路传下去，最后的报错是一句看不出所以然的 fetch failed。
+ */
 export function parseTarget(host, port) {
   let raw = String(host ?? '').trim()
   if (!raw) fail('host_required', '要填对方的地址。')
   raw = raw.replace(/^https?:\/\//i, '').replace(/\/+$/, '')
-  let parsedPort = Number(port)
-  const withPort = /^(.*):(\d{1,5})$/.exec(raw)
-  if (!withPort) {
-    if (!Number.isSafeInteger(parsedPort) || parsedPort <= 0) parsedPort = DEFAULT_PORT
-    return { host: raw, port: parsedPort }
+
+  const validPort = (value) => Number.isSafeInteger(value) && value >= 1 && value <= 65535
+  const explicit = port === undefined || port === null || port === '' ? null : Number(port)
+
+  let hostPart = raw
+  let fromString = null
+  const bracketed = /^\[([^\]]+)\](?::(\d+))?$/.exec(raw)
+  if (bracketed) {
+    hostPart = bracketed[1]
+    if (bracketed[2] !== undefined) fromString = Number(bracketed[2])
+  } else if (/^[^:]+:\d+$/.test(raw)) {
+    // 一个冒号：主机名/IPv4 + 端口
+    const at = raw.lastIndexOf(':')
+    hostPart = raw.slice(0, at)
+    fromString = Number(raw.slice(at + 1))
   }
-  if (!Number.isSafeInteger(parsedPort) || parsedPort <= 0) parsedPort = Number(withPort[2])
-  return { host: withPort[1], port: parsedPort }
+  // 其余情况（含裸 IPv6）整段当地址，不加端口
+
+  if (explicit !== null) {
+    if (!validPort(explicit)) fail('bad_port', `端口 ${String(port)} 不在 1–65535 之间。`)
+    return { host: hostPart, port: explicit }
+  }
+  if (fromString !== null) {
+    if (!validPort(fromString)) fail('bad_port', `端口 ${fromString} 不在 1–65535 之间。`)
+    return { host: hostPart, port: fromString }
+  }
+  return { host: hostPart, port: DEFAULT_PORT }
 }
 
+/** URL 里的 IPv6 必须带方括号，否则 `http://fe80::1:4399` 会被当成别的东西。 */
 export function baseUrl(host, port) {
-  return `http://${host}:${port}`
+  const name = String(host ?? '')
+  const bracketed = name.startsWith('[') || !name.includes(':') ? name : `[${name}]`
+  return `http://${bracketed}:${port}`
 }
 
 function unwrap(payload) {

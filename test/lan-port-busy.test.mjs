@@ -96,3 +96,35 @@ test('端口腾出来之后，同一个端口能正常起来（失败那次没�
     await dispose()
   }
 })
+
+/**
+ * 端口被占用不是永久状态。
+ *
+ * 占着它的程序随时会退出（另一个实例被关掉、临时起的东西跑完）。不自己重试的话，
+ * 这台机器在插件重载之前都不会再服务 —— 而人看到的只是「一直连不上」，
+ * 想不通为什么要重启一个没崩的东西。
+ */
+test('端口被占用之后腾出来：宿主自己重试着等，不用重载插件', async () => {
+  const { server, port } = await occupyPort()
+  process.env.DSH_CHATROOM_PORT = String(port)
+  process.env.DSH_CHATROOM_LISTEN_RETRY_MS = '200'
+  const dir = await mkdtemp(join(tmpdir(), 'lan-busy-retry-'))
+  const fake = fakeCtx(dir, { reply: 'ok' })
+  const dispose = await apply(fake.ctx)
+  try {
+    const blocked = await snapshot(fake)
+    assert.equal(blocked.lan.serving, false, '前置条件：端口正被占着')
+
+    await closeServer(server)
+
+    const serving = await until(async () => {
+      const view = await snapshot(fake)
+      return view.lan.serving ? view : null
+    }, { label: '端口腾出来之后自己起来', timeoutMs: 8000 })
+    assert.equal(serving.lan.port, port, '用的还是原来那个端口')
+    assert.equal(serving.lan.error ?? null, null, '起来了就不该还挂着上一次的失败原因')
+  } finally {
+    delete process.env.DSH_CHATROOM_LISTEN_RETRY_MS
+    await dispose()
+  }
+})

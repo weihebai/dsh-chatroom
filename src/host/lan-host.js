@@ -16,7 +16,7 @@ import {
 import { ASSIGN_TIMEOUT, MAX_BODY, PEER_IDLE, WAIT_MS, fail, lanAddresses } from './lan.js'
 import { pageMessages, projectForPeer, roomSignature } from './project.js'
 import { claimColor, isWhaleColor } from './palette.js'
-import { code, codeStatusCached } from './code.js'
+import { codeStatusCached } from './code.js'
 
 /**
  * LAN 宿主：这台机器上的房间让局域网里另一台机器加入。
@@ -248,8 +248,9 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
     return {
       serving: Boolean(server && bound.port),
       port: bound.port,
-      /** 跑着的这份代码是哪一版、什么时候进的进程：热重载/重启后与原值可比。 */
-      code,
+      /** 跑着的这份代码是哪一版、什么时候进的进程：热重载/重启后与原值可比。
+       * 用缓存版：`status()` 每次快照都会调，而一次 codeStatus() 是十来个 stat。 */
+      code: codeStatusCached(),
       machine,
       addresses: lanAddresses(),
       error: lastError,
@@ -1262,6 +1263,11 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
           : String(error?.message ?? error)
       log('lan_listen_failed', lastError)
       await new Promise((resolve) => next.close(() => resolve()))
+      /**
+       * 端口被占用不是永久状态：占着它的程序（另一个实例、临时起的东西）随时会退出。
+       * 不重试的话，那台机器在插件重载之前都不会再服务 —— 而人看到的只是「一直连不上」。
+       */
+      if (error?.code === 'EADDRINUSE') scheduleRetry(wantPort)
       return status()
     }
     server = next
@@ -1272,8 +1278,32 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
     return status()
   }
 
+  /**
+   * 端口占用后的重试间隔：十秒一次，直到成功或宿主被停掉。
+   * 测试用 DSH_CHATROOM_LISTEN_RETRY_MS 压短 —— 真等十秒的用例没人愿意等。
+   */
+  function listenRetryMs() {
+    const raw = Number(process.env.DSH_CHATROOM_LISTEN_RETRY_MS)
+    return Number.isSafeInteger(raw) && raw > 0 ? raw : 10_000
+  }
+  let retryTimer = null
+
+  function scheduleRetry(wantPort) {
+    if (retryTimer || closed) return
+    retryTimer = setTimeout(() => {
+      retryTimer = null
+      if (closed) return
+      start(wantPort).catch((error) => log('lan_listen_retry_failed', error))
+    }, listenRetryMs())
+    retryTimer.unref?.()
+  }
+
   async function stop() {
     closed = true
+    if (retryTimer) {
+      clearTimeout(retryTimer)
+      retryTimer = null
+    }
     if (sweeper) {
       clearInterval(sweeper)
       sweeper = null

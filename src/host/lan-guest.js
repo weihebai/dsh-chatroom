@@ -30,6 +30,14 @@ function hostSelfColor(value) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
+/**
+ * 连不上时的退避：1.5s 起，每次翻倍，封顶 30s。
+ *
+ * 固定 1.5 秒的问题在于「对面可能关一晚上」：那台机器会整晚每 1.5 秒发一次请求，
+ * 而人都不知道它还在敲。翻倍之后，真掉线的链路很快安静下来。
+ */
+const nextDelay = (current) => Math.min(30_000, current > 0 ? current * 2 : 1500)
+
 const shortId = (prefix) => `${prefix}_${randomUUID().replace(/-/g, '').slice(0, 12)}`
 
 /**
@@ -151,7 +159,13 @@ export function createLanGuest({ store, runner, gate = null, log = () => {} } = 
     room.activity = null
   }
 
-  function upsertMirror(draft, record, snapshot) {
+  /**
+   * 把宿主的一间屋映成本地镜像。
+   *
+   * `activate` 只在**用户主动加入**时为 true：自动重连（rejoin / resume）不该把人正在看的
+   * 房间切走 —— 宿主重启一次，用户的视图就跳一次，比连不上更烦。
+   */
+  function upsertMirror(draft, record, snapshot, { activate = false } = {}) {
     draft.links = (draft.links ?? []).filter((link) => link.id !== record.id).concat(record)
     const next = mirrorRoom(record, snapshot)
     preserveBindings(next, record.localRoomId)
@@ -162,7 +176,7 @@ export function createLanGuest({ store, runner, gate = null, log = () => {} } = 
     draft.rooms = draft.rooms.filter((room) => room.id !== record.localRoomId)
     draft.rooms.push(next)
     // 刚加入就把视图切过去：用户下一步一定是想说话，而不是回到本机空房间。
-    draft.activeRoomId = next.id
+    if (activate) draft.activeRoomId = next.id
   }
 
   /**
@@ -230,9 +244,26 @@ export function createLanGuest({ store, runner, gate = null, log = () => {} } = 
     }
   }
 
+  /**
+   * 这份快照是不是比上一次的更新。
+   *
+   * 同一个链接上会并发收到多份快照（长轮询、发言回执、改名回执各带一份）。后发的先到很正常，
+   * 而旧的那份会把镜像**改回**旧状态：消息闪一下没了、未读数闪回来。宿主的 revision 是单调的，
+   * 拿它比一次就够。`reset` 用于重新握手（宿主重启、peerId 换了，revision 从头算）。
+   */
+  function fresher(linkId, snapshot, { reset = false } = {}) {
+    const runtime = runtimeOf(linkId)
+    const revision = Number(snapshot?.revision)
+    if (!Number.isFinite(revision)) return true
+    if (!reset && typeof runtime.snapshotRevision === 'number' && revision < runtime.snapshotRevision) return false
+    runtime.snapshotRevision = revision
+    return true
+  }
+
   function applyRemote(linkId, snapshot) {
     const record = linkById(linkId)
     if (!record) return null
+    if (!fresher(linkId, snapshot)) return null
     const next = mirrorRoom(record, snapshot)
     preserveBindings(next, record.localRoomId)
     // 宿主那边把这间屋子解散了：投影里没有它了。
@@ -330,7 +361,8 @@ export function createLanGuest({ store, runner, gate = null, log = () => {} } = 
       hostOld: false,
       createdAt: existing?.createdAt ?? new Date().toISOString(),
     }
-    store.commit((draft) => upsertMirror(draft, record, value.snapshot))
+    fresher(linkId, value.snapshot, { reset: true })
+    store.commit((draft) => upsertMirror(draft, record, value.snapshot, { activate: true }))
     start(linkId)
     return record
   }
@@ -365,6 +397,7 @@ export function createLanGuest({ store, runner, gate = null, log = () => {} } = 
           { timeoutMs: 15_000 },
         )
         runtime.failedAt = 0
+        fresher(linkId, value.snapshot, { reset: true })
         store.commit((draft) => {
           const next = {
             ...record,
@@ -406,6 +439,7 @@ export function createLanGuest({ store, runner, gate = null, log = () => {} } = 
 
   async function stateLoop(linkId, runtime) {
     let since = -1
+    let delay = 0
     while (!runtime.stopped) {
       const record = linkById(linkId)
       if (!record) break
@@ -415,6 +449,7 @@ export function createLanGuest({ store, runner, gate = null, log = () => {} } = 
           { timeoutMs: 40_000, signal: runtime.controller.signal },
         )
         since = Number(value.revision ?? since)
+        delay = 0
         applyRemote(linkId, value.snapshot)
       } catch (error) {
         if (runtime.stopped) break
@@ -425,16 +460,17 @@ export function createLanGuest({ store, runner, gate = null, log = () => {} } = 
           // 重新握手也失败时不能立刻再试：403 是秒回的，rejoin 里又有 3 秒熔断会秒回 null，
           // 两句凑一起就是「一秒打对面几百次」的紧循环（实测 2.5 秒 750 次）。房间被解散、
           // 地址上换了一台机器都会走到这里，对方可能正在重启，不该被我们按着打。
-          if (!value) await sleep(1500)
+          if (!value) await sleep((delay = nextDelay(delay)))
           continue
         }
         markStatus(linkId, { status: 'offline', error: String(error?.message ?? error).slice(0, 200) })
-        await sleep(1500)
+        await sleep((delay = nextDelay(delay)))
       }
     }
   }
 
   async function assignmentLoop(linkId, runtime) {
+    let delay = 0
     /**
      * 正在跑的派发。**领到一条就回去领下一条**，不等这一轮跑完。
      *
@@ -461,12 +497,13 @@ export function createLanGuest({ store, runner, gate = null, log = () => {} } = 
         if (error?.code === 'peer_unknown') {
           const value = await rejoin(linkId)
           // 同上：握手没成功就先等一拍，别把长轮询变成对空地址的紧循环。
-          if (!value) await sleep(1500)
+          if (!value) await sleep((delay = nextDelay(delay)))
           continue
         }
-        await sleep(1500)
+        await sleep((delay = nextDelay(delay)))
         continue
       }
+      delay = 0
       const assignment = value?.assignment
       if (!assignment) continue
       track(
@@ -775,17 +812,31 @@ export function createLanGuest({ store, runner, gate = null, log = () => {} } = 
 
   /** 进程重启后把上次加入的房间接回来：宿主那边的 peerId 已经失效，重新握手。 */
   async function resume() {
-    for (const record of links()) {
-      // 已经解散的屋子没有再握手的意思：重新 join 只会拿到 room_not_found，
-      // 白白把「已解散」这条状态覆盖成「离线」。
-      if (record.status === 'gone') continue
-      try {
-        await join({ host: record.host, port: record.port, code: record.code, machine: record.machine })
-      } catch (error) {
-        log('lan_resume_failed', { link: record.id, error })
-        markStatus(record.id, { status: 'offline', error: String(error?.message ?? error).slice(0, 200) })
-      }
-    }
+    // 并行恢复：串行的话 N 条链接 × 每条 15 秒超时，桌面端起来要等一分多钟才可用。
+    await Promise.allSettled(
+      links()
+        .filter((record) => {
+          // 已经解散的屋子没有再握手的意思：重新 join 只会拿到 room_not_found，
+          // 白白把「已解散」这条状态覆盖成「离线」。
+          return record.status !== 'gone'
+        })
+        .map(async (record) => {
+          try {
+            await join({ host: record.host, port: record.port, code: record.code, machine: record.machine })
+          } catch (error) {
+            log('lan_resume_failed', { link: record.id, error })
+            markStatus(record.id, { status: 'offline', error: String(error?.message ?? error).slice(0, 200) })
+            /**
+             * 握手失败也把循环起起来。
+             *
+             * 桌面端起来时宿主可能还没开（另一台机器还没开机、或它正在重启）。以前这里直接返回，
+             * 于是这条链接**永远不会再自己连上** —— 用户只能手动重新加入一次。
+             * 循环里的 peer_unknown 会触发 rejoin，网络错误按退避重试，所以放它跑就够了。
+             */
+            start(record.id)
+          }
+        }),
+    )
   }
 
   function snapshotView() {
