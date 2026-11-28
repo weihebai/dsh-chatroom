@@ -263,6 +263,17 @@ export function createLanGuest({ store, runner, gate = null, log = () => {} } = 
   function applyRemote(linkId, snapshot) {
     const record = linkById(linkId)
     if (!record) return null
+    /**
+     * 同一版快照又收到一次：什么都不用做。
+     *
+     * 一条链接上会并发收到多份投影（长轮询、发言回执、改名回执各带一份），它们的 revision
+     * 往往相同。以前每一次都 commit：落一次盘、叫醒所有界面订阅者 —— 一份没变的投影
+     * 反复重写 state.json。
+     */
+    const runtime = runtimeOf(linkId)
+    const revision = Number(snapshot?.revision)
+    const has = store.state.rooms.some((row) => row.id === record.localRoomId)
+    if (has && Number.isFinite(revision) && runtime.snapshotRevision === revision) return null
     if (!fresher(linkId, snapshot)) return null
     const next = mirrorRoom(record, snapshot)
     preserveBindings(next, record.localRoomId)

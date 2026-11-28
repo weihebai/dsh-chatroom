@@ -103,3 +103,18 @@ test('地址解析：端口越界要当场说清，不能一路传到 fetch 才�
     )
   }
 })
+
+/*
+ * 地址表要缓存：`status()` 每次投影都调它，而 `os.networkInterfaces()` 是一次系统调用。
+ * 缓存生效时，连续调用返回的是**同一个数组**（不是内容相同的新数组）—— 这就是「一次系统调用」。
+ */
+test('地址表缓存：连续取十次只算一次；显式传网卡表时不缓存', () => {
+  const first = lanAddresses()
+  for (let i = 0; i < 10; i += 1) {
+    assert.equal(lanAddresses(), first, '窗口内应当返回同一份结果（同一个数组）')
+  }
+  // 显式传表是纯函数：测试要的就是「给定输入给定输出」，不能拿缓存糊弄
+  const fake = { WLAN: [{ address: '10.0.0.5', family: 'IPv4', internal: false }] }
+  assert.notEqual(lanAddresses(fake), lanAddresses(fake))
+  assert.deepEqual(lanAddresses(fake).map((row) => row.address), ['10.0.0.5'])
+})

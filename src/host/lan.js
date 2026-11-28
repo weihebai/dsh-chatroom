@@ -51,11 +51,29 @@ function rank(name, address) {
 }
 
 /**
+ * 缓存窗口。`status()` 每次投影都会调它，而 `os.networkInterfaces()` 是一次系统调用 ——
+ * 长轮询每 25 秒一轮、每次快照都算一遍，纯属白花。地址变动是「插拔网线」级别的事件，
+ * 5 秒的旧值不会误导任何人（界面上也没人指望它实时跟着 DHCP 跳）。
+ */
+const ADDRESS_TTL_MS = 5000
+let addressCache = { at: 0, value: null }
+
+/**
  * 本机在局域网里的 IPv4 地址，按「对方最可能连得上」的顺序排好。
  *
  * 169.254.x.x（APIPA：没拿到 DHCP 时自己编的地址）进不了另一台机器，直接不算候选。
  */
-export function lanAddresses(nets = networkInterfaces()) {
+export function lanAddresses(nets) {
+  // 显式传了网卡表（测试）就照它算，不缓存：那是「给定输入给定输出」的纯函数。
+  if (nets) return computeAddresses(nets)
+  const now = Date.now()
+  if (addressCache.value && now - addressCache.at < ADDRESS_TTL_MS) return addressCache.value
+  const value = computeAddresses(networkInterfaces())
+  addressCache = { at: now, value }
+  return value
+}
+
+function computeAddresses(nets) {
   const out = []
   let index = 0
   for (const [name, list] of Object.entries(nets ?? {})) {
