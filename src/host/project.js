@@ -43,6 +43,70 @@ export function pageMessages(room, { beforeSeq, limit } = {}) {
   }
 }
 
+/**
+ * 给**加入方**的投影：只含它所在的那一间屋，别人的 peerId 一个都不带。
+ *
+ * 为什么不能直接复用 project()：那份投影是给本机界面用的，里面有全部房间（连着房间码）、
+ * links（宿主自己当加入方时用的房间码）、bots（含 cwd 与 sessionId）。而 peerId 是
+ * 除 /lan/join 外所有 LAN 端点的唯一凭据 —— 把它发给别人，等于把「冒充他发言、
+ * 领走他的派发、把他踢出屋子」的能力一起发出去。所以这里按查看者裁一遍：
+ *
+ *   - rooms 只留 peer.roomId 这一间，其余（连同它们的 code）不出现；
+ *   - links / bots 不出现：加入方的镜像只读 rooms，用不上这两样；
+ *   - 成员的 owner：本人那组仍是自己的 peerId（他自己的凭据，他本来就知道），
+ *     本机的人仍是 'local'，其余机器一律折成 'other' —— 也就分得出「是不是我这组的」；
+ *   - lan.peers 去掉 id：在线列表只用于显示有几台机器，不需要凭据。
+ */
+export function projectForPeer(state, peer, extra = {}) {
+  const room = state.rooms.find((row) => row.id === peer?.roomId) ?? null
+  // 先裁状态再走同一份投影：镜像需要的字段（unread/truncated/activity 的算法）只有一处。
+  const scoped = { ...state, rooms: room ? [room] : [], activeRoomId: room ? room.id : null }
+  const view = project(scoped, { ...extra, viewerId: extra.viewerId ?? peer?.selfMemberId })
+  view.links = []
+  view.bots = []
+  for (const row of view.rooms) {
+    row.members = row.members.map((member) => {
+      if (member.owner === peer?.id || member.owner === 'local') return member
+      return { ...member, owner: 'other' }
+    })
+  }
+  if (view.lan && Array.isArray(view.lan.peers)) {
+    view.lan = {
+      ...view.lan,
+      peers: view.lan.peers.map(({ id: _id, ...row }) => row),
+    }
+  }
+  return view
+}
+
+/**
+ * 一间屋「有没有值得让加入方醒一次」的指纹。
+ *
+ * 长轮询以前比的是全局 revision：宿主上**任何**一间屋有动静，所有加入方都被叫醒，
+ * 各自拉一遍跟自己无关的投影。指纹只取这一间屋里界面上会变的东西，别人那间屋
+ * 怎么变都不影响它。error 占位是就地改写的（seq 不变），所以带上最后一条的
+ * 状态与长度，否则「对面没回上来」这类改写不会让界面刷新。
+ */
+export function roomSignature(room, viewerId) {
+  if (!room) return 'absent'
+  const members = room.members
+    .map((member) => [member.id, member.name, member.role ?? '', member.color ?? '', member.owner ?? ''].join(':'))
+    .join('|')
+  const last = room.messages.at(-1)
+  const activity = room.activity
+    ? Object.keys(room.activity).sort().join(',') + ':' + (room.activity.streaming?.text?.length ?? 0)
+    : ''
+  return [
+    room.nextSeq,
+    room.messages.length,
+    last ? `${last.seq}:${last.status ?? ''}:${last.text?.length ?? 0}` : '',
+    unreadOf(room, viewerId),
+    JSON.stringify(room.rules),
+    members,
+    activity,
+  ].join('~')
+}
+
 export function project(state, extra = {}) {
   const viewerId = extra.viewerId ?? state.self.id
   const active = state.rooms.find((room) => room.id === state.activeRoomId) ?? null

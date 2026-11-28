@@ -14,7 +14,7 @@ import {
   seatOf,
 } from './rooms.js'
 import { ASSIGN_TIMEOUT, MAX_BODY, PEER_IDLE, WAIT_MS, fail, lanAddresses } from './lan.js'
-import { pageMessages, project } from './project.js'
+import { pageMessages, projectForPeer, roomSignature } from './project.js'
 import { claimColor, isWhaleColor } from './palette.js'
 import { code, codeStatus } from './code.js'
 
@@ -171,22 +171,34 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
     })
   }
 
-  function waitRevision(since, ms) {
-    if (store.state.revision !== since) return Promise.resolve()
+  /**
+   * 等到**这间屋**真的变了。
+   *
+   * 以前这里等的是全局 revision，而 revision 是整个进程共享的：宿主上任何一间屋有人说话，
+   * 所有加入方都被叫醒，各自再拉一遍跟自己无关的投影。加入方本来就只看得见自己那间屋，
+   * 所以醒来的判据也只能是那间屋的指纹（roomSignature）。
+   *
+   * 超时照样回包：长轮询断开重连的那段空窗里，界面靠它维持「还连着」。
+   */
+  function waitRoomChange(peer, sig, ms) {
+    const room = () => getRoom(store.state, peer.roomId)
     return new Promise((resolve) => {
       let settled = false
-      const finish = () => {
+      const done = (force) => {
         if (settled) return
+        // 不是这间屋的变化：继续等，不把这次唤醒当成「有数据了」。
+        if (!force && roomSignature(room(), peer.selfMemberId) === sig) return
         settled = true
-        wakers.delete(finish)
         clearTimeout(timer)
         unsubscribe()
+        wakers.delete(onWake)
         resolve()
       }
-      const timer = setTimeout(finish, ms)
+      const onWake = () => done(false)
+      const timer = setTimeout(() => done(true), ms)
       timer.unref?.()
-      const unsubscribe = store.subscribe(finish)
-      wakers.add(finish)
+      const unsubscribe = store.subscribe(onWake)
+      wakers.add(onWake)
     })
   }
 
@@ -552,7 +564,7 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
       roomId: room.id,
       selfMemberId: peer.selfMemberId,
       hostMachine: machine,
-      snapshot: project(store.state, { lan: status(), viewerId: peer.selfMemberId }),
+      snapshot: viewFor(peer),
     }
   }
 
@@ -744,8 +756,16 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
     return { ok: true, late: 'delivered' }
   }
 
+  /**
+   * 回给某一台加入方的快照：只含它那间屋，别人的 peerId 一个都不带（见 projectForPeer）。
+   *
+   * 顺手记下「这一次发出去时这间屋长什么样」：下一次 /lan/state 靠它判断有没有新东西，
+   * 而不是靠全局 revision —— 别的房间有动静不该把这台机器叫醒。
+   */
   function viewFor(peer) {
-    return project(store.state, { lan: status(), viewerId: peer.selfMemberId })
+    const view = projectForPeer(store.state, peer, { lan: status(), viewerId: peer.selfMemberId })
+    peer.sentSig = roomSignature(getRoom(store.state, peer.roomId), peer.selfMemberId)
+    return view
   }
 
   /**
@@ -784,11 +804,18 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
         value = joinWithThrottle(await readJson(request), ipOf(request))
       } else if (path === '/lan/state' && request.method === 'GET') {
         const peer = requirePeer(url.searchParams.get('peerId'))
-        const since = Number(url.searchParams.get('since') ?? -1)
         peer.inflight = (peer.inflight ?? 0) + 1
         let why = 'value'
         try {
-          why = await Promise.race([waitRevision(since, WAIT_MS).then(() => 'value'), closedSignal(request, response)])
+          // since 只当一个过时的提示保留：醒来的判据必须是「这间屋」有没有变，
+          // 否则宿主上别的房间说一句话，这台机器也会被叫醒去拉一份用不上的快照。
+          const sig = roomSignature(getRoom(store.state, peer.roomId), peer.selfMemberId)
+          if (peer.sentSig === sig) {
+            why = await Promise.race([
+              waitRoomChange(peer, sig, WAIT_MS).then(() => 'value'),
+              closedSignal(request, response),
+            ])
+          }
         } finally {
           peer.inflight -= 1
         }
