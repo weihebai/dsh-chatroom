@@ -81,6 +81,9 @@ Rules   = { mention, roundRobin, chairId, maxSpeakers, maxDepth, maxChars }
 - `revision` 是「有没有变化」的唯一凭据，watch 靠它。
 - `seq` 是房间内严格递增游标，客户端的增量与未读都靠它。
 - `opKey` 做幂等：同一个 key 重发不会进两遍（网络抖动时的重试安全）。
+- **「这条是不是新加的」只看 `nextSeq`，别看 `messages.length`**。房间到 `LIMITS.messages`
+  （4000）之后每 push 一条就裁掉最旧一条，前后长度一样 —— 用长度判断，满仓之后 `@agent`
+  就永远不会被派发，且完全静默。`nextSeq` 只在真的新增时前进，`opKey` 命中已有那条时不动。
 - `status:'error'` 的占位消息**不进**喂给模型的对话记录，否则模型会看到一堆「某某没回上来」。
 - `activity` 是「正在发言」的瞬时状态，也放在状态里，这样一轮结束/失败都能被界面看到。
 - `owner` 是「这个成员由哪台机器负责」。`'local'` = 本机驱动；`peerId` = 它的人和 agent

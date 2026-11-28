@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp } from 'node:fs/promises'
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -806,5 +806,86 @@ test('失败的命令返回带 details 的错误信封（核心校验器要求�
     assert.ok(res.error.details, 'details 必须是对象，否则核心会把整条失败改写成 invalid server-response failure')
   } finally {
     await dispose()
+  }
+})
+/**
+ * 房间存满 4000 条之后，人说话还得能派发。
+ *
+ * 这条钉的是一个只有「满仓」才暴露的坏法：以前判「是不是新的一条」用的是
+ * `messages.length` 前后比较，而房间到上限之后每 push 一条就裁掉一条 ——
+ * 前后长度都是 4000，判据恒为 false，`@agent` 从此静默不响应。
+ * 判据要换成 `nextSeq`（只有真的新增时它才前进）。
+ */
+test('房间存满 4000 条之后，人发言照样能派发 agent；同一 opKey 重发不重复派发', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'chatroom-full-'))
+
+  // 第一次装载：建一间屋、带一个 agent，然后关掉（state.json 落盘）。
+  const first = fakeCtx(dir)
+  const disposeFirst = await apply(first.ctx)
+  let roomId = null
+  let botId = null
+  try {
+    const created = await call(first.routes, 'command', { action: 'room.create', input: { name: '满仓屋' } })
+    assert.equal(created.ok, true, JSON.stringify(created.error))
+    roomId = created.value.rooms[0].id
+    const seeded = await call(first.routes, 'command', { action: 'member.createBot', input: { roomId, name: '阿甲' } })
+    assert.equal(seeded.ok, true, JSON.stringify(seeded.error))
+    botId = seeded.value.rooms[0].members.find((member) => member.kind === 'bot').id
+  } finally {
+    await disposeFirst()
+  }
+
+  // 把存档改成「刚好存满」：4000 条历史，nextSeq 顺接。
+  const file = join(dir, 'dsh-chatroom', 'state.json')
+  const saved = JSON.parse(await readFile(file, 'utf8'))
+  const room = saved.rooms.find((row) => row.id === roomId)
+  assert.ok(room, '存档里应该有那间屋')
+  room.messages = Array.from({ length: 4000 }, (_, index) => ({
+    seq: index + 1,
+    id: `ms_hist_${index + 1}`,
+    at: new Date(Date.UTC(2026, 0, 1, 0, 0, index)).toISOString(),
+    authorId: saved.self.id,
+    authorName: saved.self.name,
+    authorKind: 'human',
+    text: `第 ${index + 1} 条历史`,
+    mentions: [],
+    replyTo: null,
+    origin: { kind: 'local' },
+    status: 'sent',
+    opKey: null,
+  }))
+  room.nextSeq = 4001
+  room.reads = { [saved.self.id]: 4000 }
+  await writeFile(file, JSON.stringify(saved, null, 2), 'utf8')
+
+  // 第二次装载：这时屋里已经有 4000 条。
+  const second = fakeCtx(dir)
+  const disposeSecond = await apply(second.ctx)
+  try {
+    const before = await call(second.routes, 'snapshot', {})
+    const full = before.value.rooms.find((row) => row.id === roomId)
+    // 投影只带最近 200 条，所以这里看 nextSeq（4000 条之后下一个是 4001）。
+    assert.equal(full.nextSeq, 4001, '前置条件：屋里应当已经存满 4000 条')
+    assert.equal(full.truncated, true, '前置条件：投影应当说还有更早的')
+
+    const payload = { action: 'msg.send', input: { roomId, text: '@阿甲 满仓了还在吗', opKey: 'k_full' } }
+    const sent = await call(second.routes, 'command', payload)
+    assert.equal(sent.ok, true, JSON.stringify(sent.error))
+    await tick(300)
+    assert.equal(second.prompts.length, 1, `满仓之后也必须真的派发，实际 ${second.prompts.length}`)
+
+    // 同一句话重发（同一个 opKey）：不再派发，也不再落库。
+    const again = await call(second.routes, 'command', payload)
+    assert.equal(again.ok, true, JSON.stringify(again.error))
+    await tick(400)
+    assert.equal(second.prompts.length, 1, `同一 opKey 重发不该再驱动一轮，实际 ${second.prompts.length}`)
+    const after = await call(second.routes, 'snapshot', {})
+    const roomNow = after.value.rooms.find((row) => row.id === roomId)
+    assert.ok(
+      roomNow.messages.filter((message) => message.text === '@阿甲 满仓了还在吗').length === 1,
+      '重发不该在屋里多一条',
+    )
+  } finally {
+    await disposeSecond()
   }
 })

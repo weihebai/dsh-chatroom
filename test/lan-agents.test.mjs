@@ -275,3 +275,36 @@ test('撞上旧版本宿主（没有补报接口）：不炸、不重试到天�
     await host.dispose().catch(() => {})
   }
 })
+
+/**
+ * 加入方重发同一个 opKey：屋里只该有一条，也只该有一轮。
+ *
+ * 网络抖动时加入方会重发（同一个 opKey）。宿主那边 postMessage 认得这个 key、返回
+ * 已有的那条 —— 但如果「要不要调度一轮」看的是「有没有拿到返回的消息」，
+ * 重发就会让屋里同一个 agent 把那句话答两遍。判据必须是「这一刻真的新增了没有」。
+ */
+test('加入方重发同一个 opKey：屋里只落一条，也只驱动一轮', async () => {
+  const { host, guest, roomId, mirror } = await setup({ guestReply: '收到，只答一遍。' })
+  try {
+    await command(guest, 'bot.create', { name: '阿乙', role: '盯尾货库存', roomId: mirror.id })
+    await until(async () => byName(roomById(await snapshot(host), roomId), '阿乙'), { label: '宿主先看到阿乙' })
+
+    await command(guest, 'msg.send', { roomId: mirror.id, text: '@阿乙 说一句', opKey: 'k_lan_dup' })
+    await command(guest, 'msg.send', { roomId: mirror.id, text: '@阿乙 说一句', opKey: 'k_lan_dup' })
+
+    const room = await until(async () => {
+      const view = roomById(await snapshot(host), roomId)
+      return view.messages.some((message) => message.authorName === '阿乙') ? view : null
+    }, { label: '那一轮跑完' })
+
+    assert.equal(
+      room.messages.filter((message) => message.text === '@阿乙 说一句').length,
+      1,
+      '同一个 opKey 重发不该在宿主屋里多出一条',
+    )
+    assert.equal(guest.prompts.length, 1, `重发不该再驱动一轮，实际 ${guest.prompts.length}`)
+  } finally {
+    await guest.dispose().catch(() => {})
+    await host.dispose().catch(() => {})
+  }
+})

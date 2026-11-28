@@ -907,7 +907,12 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
           authorId = agent.id
         }
         let posted = null
+        let added = false
         store.commit((draft) => {
+          // 同 plugin.js 的 msg.send：新增与否看 nextSeq，不看 messages.length
+          // （房间满 4000 条之后长度恒定，长度判据恒为 false）。
+          // 这里尤其要准：opKey 命中的重发如果也调 onHumanMessage，同一句话会被答两遍。
+          const beforeSeq = getRoom(draft, peer.roomId)?.nextSeq ?? 0
           posted = postMessage(draft, {
             roomId: peer.roomId,
             authorId,
@@ -917,9 +922,10 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
             origin: { kind: 'lan', peer: peer.address, machine: peer.machine },
             opKey: input.opKey,
           })
+          added = (getRoom(draft, peer.roomId)?.nextSeq ?? 0) > beforeSeq
         })
         // silent：只落库、不触发任何回合（完成通知走这条）。
-        if (posted && input.silent !== true) onHumanMessage({ roomId: peer.roomId, messageId: posted.id })
+        if (added && posted && input.silent !== true) onHumanMessage({ roomId: peer.roomId, messageId: posted.id })
         value = { messageId: posted?.id ?? null, seq: posted?.seq ?? null, snapshot: viewFor(peer) }
       } else if (path === '/lan/assignments' && request.method === 'GET') {
         const peer = requirePeer(url.searchParams.get('peerId'))

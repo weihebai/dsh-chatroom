@@ -401,5 +401,16 @@ E4 是改动面最大的一步，放在最后做。做之前确认 C、D 节已�
   `Math.random` 换成抛异常的函数，房间码照样生成）。已确认「房间上限 / 地址上限 / 发言限速 /
   ping 缓存」这 4 条在关掉实现后失败。
 
+### B1（已完成）
+
+- `msg.send`（`plugin.js`）与 `/lan/message`（`lan-host.js`）都改成比 `nextSeq` 的前后值，
+  不再比 `messages.length`。满仓（4000 条）之后前者恒为 false，`@agent` 静默失效。
+- 同一处修了 LAN 那条链路：opKey 命中的重发以前也会调 `onHumanMessage`（多喊一次调度）。
+  调度器自己会按 messageId 去重，所以这不是「答两遍」的现场，但保留一次多余的调度没有意义。
+- 新增两条测试：`test/host.integration.test.mjs` 里「存档写满 4000 条后重新装载，
+  `@agent` 仍然派发、同一 opKey 重发不重复」（已确认在旧实现上失败，报「实际 0」）；
+  `test/lan-agents.test.mjs` 里「加入方重发同一 opKey：屋里只落一条、只驱动一轮」。
+- `ARCHITECTURE.md` §3 补了一条：判「是不是新加的一条」只看 `nextSeq`。
+
 - 待决：LAN 宿主是否改为「有房间需要分享时才监听 0.0.0.0」，或增加一个开关（来自 A4）。
 - 待决：本机投影是否改为只带当前房间的完整消息（来自 D2，涉及客户端契约）。

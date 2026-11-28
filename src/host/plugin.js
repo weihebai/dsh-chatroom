@@ -345,7 +345,11 @@ export async function dispatch({ store, speaker, gate = null, lan = null, comman
       let posted = null
       let added = false
       store.commit((draft) => {
-        const before = getRoom(draft, input.roomId)?.messages.length ?? 0
+        // 判「是不是新的一条」要用 nextSeq，不能用 messages.length：房间到 LIMITS.messages
+        // 之后每 push 一条就裁掉一条，前后长度一样，长度判据恒为 false —— 4000 条之后
+        // 人说什么都派发不出去。nextSeq 只在真的新增时前进（opKey 命中已有那条时不动），
+        // 正好也是这条消息自己的 seq。
+        const beforeSeq = getRoom(draft, input.roomId)?.nextSeq ?? 0
         posted = postMessage(draft, {
           roomId: input.roomId,
           authorId: draft.self.id,
@@ -356,7 +360,7 @@ export async function dispatch({ store, speaker, gate = null, lan = null, comman
           opKey: input.opKey,
         })
         // opKey 重复时 postMessage 返回已有的那条：不能再触发一轮，否则同一句话会被答两遍。
-        added = (getRoom(draft, input.roomId)?.messages.length ?? 0) > before
+        added = (getRoom(draft, input.roomId)?.nextSeq ?? 0) > beforeSeq
       })
       if (added && posted) speaker.afterHumanMessage({ roomId: input.roomId, messageId: posted.id })
       break
