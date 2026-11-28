@@ -118,7 +118,16 @@ reply  = events.filter(e => e.type==='assistant/message' && !e.data.interrupted)
 代价：每个 agent 一次发言 = 一次真实模型调用。所以有预算闸门（见 §5）。
 
 `ensureAgent` 的顺序是 `agents.get` → `agents.resume` → `agents.create`，并在进程内缓存
-handle。resume 失败（会话没落盘）时回落 create，是预期路径而不是异常路径。
+handle（同一个会话的首次调用还共用同一个进行中的 Promise）。**只有「会话确实不存在」才回落
+create**（`isMissingSession`）：临时错误（模型服务没配好、权限、磁盘忙）以前也会 create 一份
+同 id 的会话 —— 那对一份还在的会话就是两份记忆互相覆盖，比这一轮失败糟得多。
+
+**preset 解析失败就让这一轮失败**（`preset_unavailable`）。以前只打一行日志、照样建会话，
+建出来的是「能说话但没有任何工具」的 agent：它在屋里回的每一句都是「我没有执行能力」，
+人看到的是「插件坏了」，而不是「preset 坏了」。
+
+**读日志按增量**：进回合前记下 `agent.session.seq`，跑完只读这个起点之后的事件。
+每轮从 0 读一遍的开销随会话历史线性涨，而这件事每说一句话都发生一次。
 
 **读回来的最后一句未必属于这一轮**。`replyOf` 取的是会话里最后一句有文本、且没被标成
 interrupted 的 assistant 消息；用户点「停下这一轮」、或者模型这一轮只调了工具没出文本时，

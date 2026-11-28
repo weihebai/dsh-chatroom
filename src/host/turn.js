@@ -134,15 +134,22 @@ export function createBotRunner(ctx, { log = () => {} } = {}) {
     if (presets && typeof presets.resolve === 'function') {
       try {
         const resolved = await presets.resolve()
+        if (resolved?.broken) {
+          // 解析失败时照旧建会话，会得到一个「能说话但没有工具」的 agent：
+          // 它在屋里回的每一句都是「我没有执行能力」，人还以为是自己机器坏了。
+          const why = typeof resolved.broken === 'string' ? resolved.broken : (resolved.broken?.message ?? '原因不明')
+          fail('preset_unavailable', 'agent preset 没能加载：' + String(why).slice(0, 160))
+        }
         if (resolved?.id) {
           meta.agentPreset = resolved.id
-          if (resolved.broken) log('preset_broken', resolved.broken)
           setup = async (agentCtx) => {
             await presets.mount(agentCtx, resolved.id)
           }
         }
       } catch (error) {
+        if (error?.code === 'preset_unavailable') throw error
         log('preset_resolve_failed', error)
+        fail('preset_unavailable', 'agent preset 没能加载：' + String(error?.message ?? error).slice(0, 160))
       }
     }
     let agent
@@ -150,6 +157,17 @@ export function createBotRunner(ctx, { log = () => {} } = {}) {
       const handle = await registry.resume({ resumeSessionId: bot.sessionId, agentOptions })
       agent = handle.agent ?? handle
     } catch (error) {
+      /**
+       * 只有「这个会话确实不存在」才该新建一个同 id 的。
+       *
+       * 以前任何错误都回落 create：模型服务没配好、权限不足、磁盘忙这些临时错误也会走到
+       * 那一步，而 create 会拿同一个 sessionId 再建一份 —— 对一份还在的会话来说，那是
+       * 两份记忆互相覆盖，比这一轮失败糟得多。
+       */
+      if (!isMissingSession(error)) {
+        log('resume-failed', { sessionId: bot.sessionId, error })
+        fail('resume_failed', '这个 agent 的会话没能恢复：' + String(error?.message ?? error).slice(0, 160))
+      }
       log('resume-missed', error)
       // 外部成员代表的是一个已存在的会话；找不到就不能凭空造一个同 id 的，
       // 那会变成两份记忆。让调用方看到明确的原因。
@@ -162,6 +180,20 @@ export function createBotRunner(ctx, { log = () => {} } = {}) {
     return agent
   }
 
+  /**
+   * 这个错误是不是「会话不存在」。
+   *
+   * 认错误码与文案里那几种写法：新建 agent 时 resume 必然失败（磁盘上还没有它的日志），
+   * 这条路径一天要走上百次，认漏了的后果是「新建 agent 直接报错」。
+   * 反过来的代价更大（把临时错误当不存在，就会覆盖一份真会话），所以宁可只认这几种。
+   */
+  function isMissingSession(error) {
+    const code = String(error?.code ?? '')
+    if (/^(session_)?not[_-]?found$/i.test(code) || code === 'ENOENT') return true
+    if (code === 'session_unavailable') return true
+    return /no such (session|file)|session .*not found|找不到.*会话/i.test(String(error?.message ?? ''))
+  }
+
   function defaultCwd() {
     const directory = ctx.get?.('workingDirectory') ?? ctx.workingDirectory
     try {
@@ -172,11 +204,18 @@ export function createBotRunner(ctx, { log = () => {} } = {}) {
     return process.cwd()
   }
 
-  async function readReply(sessionId) {
+  /**
+   * 读这个会话的事件。
+   *
+   * `fromSeq` 是这一轮的起点（进这次回合之前会话有多少事件）：只读之后的部分就够了 ——
+   * 会话越聊越长，每轮都从 0 读一遍，开销是随历史线性涨的（几百轮的会话读一次要几百毫秒）。
+   * 基线（上一次真正发进房间的那句）另有 baselineOf() 拿一次全量，只发生在进程内第一次。
+   */
+  async function readReply(sessionId, fromSeq = 0) {
     const persistence = requireService('sessionPersistence')
     const handle = await persistence.open(sessionId, 'read')
     try {
-      const { events } = await handle.read(0, undefined, {})
+      const { events } = await handle.read(fromSeq, undefined, {})
       return { reply: replyOf(events ?? []), events: events ?? [] }
     } finally {
       await handle.close?.()
@@ -257,7 +296,7 @@ export function createBotRunner(ctx, { log = () => {} } = {}) {
     const sessions = ctx.get?.('sessions') ?? ctx.sessions
     await sessions?.flush?.(agent.session)
 
-    const { reply } = await readReply(bot.sessionId)
+    const { reply } = await readReply(bot.sessionId, before)
     const text = textOf(reply)
     if (!text) {
       const after = agent.session?.seq ?? 0

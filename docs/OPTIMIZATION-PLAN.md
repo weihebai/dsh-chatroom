@@ -480,5 +480,24 @@ E4 是改动面最大的一步，放在最后做。做之前确认 C、D 节已�
   （旧代码会真的等满 timeoutSec，跑一遍要 30 秒，代价不值）。
 - `ARCHITECTURE.md` §5、§9 补了上面这些不变式。
 
+### B6（已完成）
+
+- **增量读会话**：`readReply(sessionId, fromSeq)`，`sayOnce` 用进回合前记下的 `before = agent.session.seq`
+  作为起点。原来每轮 `read(0, …)` 全量读一遍，开销随历史线性涨。基线（上一次发进房间的那句）
+  仍由 `baselineOf()` 拿一次全量，只发生在进程内第一次。
+- **preset 失败要报出来**：`presets.resolve()` 抛错或返回 `{broken}` 时这一轮直接失败，
+  错误码 `preset_unavailable`，文案带上原因。以前只打日志、照样建会话 —— 建出来的是
+  「能说话但没有任何工具」的 agent，人看到的是「插件坏了」。
+- **resume 不再无脑回落 create**：只有 `isMissingSession(error)`（`session_not_found` /
+  `not_found` / `ENOENT` / `session_unavailable` / 文案里「no such session」这类）才建新的；
+  其余错误以 `resume_failed` 失败并带上原因。以前临时错误也会 create 一份同 id 的会话，
+  那对一份还在的会话是「两份记忆互相覆盖」。
+- 新增 4 条测试（`test/turn.test.mjs`）：第二轮 read 起点 > 0、preset 失败不建会话、
+  resume 临时错误不 create、resume「不存在」照常新建。已确认前三条在旧 `turn.js` 上失败。
+- **未核实**：`handle.read(fromSeq, undefined, {})` 的 `fromSeq` 语义（是否包含起点）在本机
+  无法查 DSH 源码；按「起点之后」实现，多读一条也不影响结果（取的是最后一条）。
+  `isMissingSession` 认的错误码同样是按 `fakeCtx` 的形状推的，真机上如果 DSH 用了别的码，
+  新建 agent 会直接报 `resume_failed` —— 那时补一个码即可。
+
 - 待决：LAN 宿主是否改为「有房间需要分享时才监听 0.0.0.0」，或增加一个开关（来自 A4）。
 - 待决：本机投影是否改为只带当前房间的完整消息（来自 D2，涉及客户端契约）。
