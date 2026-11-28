@@ -499,5 +499,31 @@ E4 是改动面最大的一步，放在最后做。做之前确认 C、D 节已�
   `isMissingSession` 认的错误码同样是按 `fakeCtx` 的形状推的，真机上如果 DSH 用了别的码，
   新建 agent 会直接报 `resume_failed` —— 那时补一个码即可。
 
+### B7（已完成）
+
+- **领取可取消**：新增 `abortOnClose(request, response)`（AbortSignal，不是老的 `closedSignal`），
+  `/lan/assignments` 把它传给 `nextAssignment(peerId, signal)`。断线立刻退出等待；
+  断在「刚领到」那一瞬间时把 `claimedAt` 清回去 —— 这条没投递出去，下一次轮询还能领到。
+- **计时从领取开始**：入队时只给一个「对面还在不在轮询」的窗口（`assignTimeout`），
+  `nextAssignment` 领走时重新计 `now + assignTimeout` 并 `arm()`。
+  第一版把入队窗口写成 `MAX_ASSIGN_WAIT`（30 分钟），被既有用例挡下来：拔线那台机器的派发
+  要按时收尾，不能挂半小时。
+- **离开/清扫立刻收尾**：`dropPeerAssignments(peerId, { code: 'peer_left' })`，
+  `/lan/leave` 与 `sweep()` 都调用。
+- **加入方并发领取**：`assignmentLoop` 领到一条就回去领下一条（`inFlight` 集合跟踪，
+  退出时 `allSettled`）。`turn.js` 的会话锁保证同一个 agent 的两条仍然串行。
+- 顺带修：`postTurnFailure` 在成员已经不在屋里时直接返回（离开/被清掉之后，
+  硬发一条「谁没回上来」既是无主消息，`postMessage` 还会因找不到发言人抛 `author_not_in_room`）。
+- 新增 `test/lan-dispatch.test.mjs`（3 条，真 HTTP）：
+  1. 领取途中断线，下一次轮询仍能领到同一条；
+  2. 入队后晾 500ms 再领、再等 500ms 续期，`/lan/hold` 仍成功（窗口从领取算）；
+  3. `/lan/leave` 之后那一轮在 1 秒内收尾。
+  已确认三条在旧 `lan-host.js` 上全部失败（第 1 条旧实现要等满 25 秒的轮询窗口）。
+- **与评审描述不符的一点**（记下来免得以后又查出「同一个 bug」）：评审说「同机两个 agent
+  同时被 @，第二个必然超时」。实际宿主对同一间屋的成员是逐个 `await speakOne` 顺序派发的
+  （`speak.js` 的 `run()`），第二条派发要等第一条跑完才入队 —— 所以这个具体场景撞不上。
+  我按「并发领取」改了加入方（防御性的，等宿主以后并行派发时不用再改），但**没有**
+  为它编一条测试，因为现在构造不出「同一 peer 两条同时挂着」的真实场景。
+
 - 待决：LAN 宿主是否改为「有房间需要分享时才监听 0.0.0.0」，或增加一个开关（来自 A4）。
 - 待决：本机投影是否改为只带当前房间的完整消息（来自 D2，涉及客户端契约）。

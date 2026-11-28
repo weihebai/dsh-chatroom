@@ -257,6 +257,20 @@ DSH 自己的端口是 loopback + cookie + 每进程随机 token，**不能**拿
 正文会被接回屋里并顶掉那条「没回上来」占位，而不是撞 `assignment_expired` 白丢一次模型调用。
 同一个人连续失败（重试又失败）只保留一条占位，不会越堆越多。
 
+**计时从「真的交给它」开始**。入队时那条派发还没人领走，凭什么叫它「45 秒没回音」：
+所以入队的期限只是一个「对面还在不在轮询」的窗口（`assignTimeout`），真正被
+`/lan/assignments` 领走的那一刻重新计时并按新窗口 `arm()`。重复计时不会累积
+（`extendAssignment` 仍受 `createdAt + MAX_ASSIGN_WAIT` 封顶）。
+
+**领取可以被取消**。`/lan/assignments` 用 `abortOnClose` 把连接断开这件事传给
+`nextAssignment`：一断就退出等待；如果断在「刚刚领到」那一瞬间，会把 `claimedAt` 清回去 ——
+那条派发没投递出去，下一次轮询必须还能领到它。不这么做，它会先在后台被领走，然后无处投递，
+屋里只能等超时落一句「对方没回应」。
+
+**那台机器走了，它名下的派发立刻收尾**（`dropPeerAssignments`，错误码 `peer_left`）：
+`/lan/leave` 与掉线清扫都会调。不收的话，屋里那一轮要一直等到派发窗口到点，
+超时上限更是 30 分钟。
+
 「这台机器还在不在」不能只看 `lastSeen`，有两种沉默但活着的情况：长轮询正挂着（25s 内不发下一个请求），
 以及正在跑模型（几十秒不轮询）。所以存活判定是 `inflight > 0 || 有未结束的 assignment || lastSeen < idle`：
 

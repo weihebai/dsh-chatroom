@@ -435,6 +435,18 @@ export function createLanGuest({ store, runner, gate = null, log = () => {} } = 
   }
 
   async function assignmentLoop(linkId, runtime) {
+    /**
+     * 正在跑的派发。**领到一条就回去领下一条**，不等这一轮跑完。
+     *
+     * 一台机器带两个 agent、两个同时被 @ 时，串行执行会让第二个排在第一个后面好几分钟：
+     * 宿主那边的等待窗口早就到了，屋里落一句「对面机器没有回应」，而它其实马上就能跑。
+     * 同一个 agent 的两条派发仍然串行 —— 那由 turn.js 的会话锁保证。
+     */
+    const inFlight = new Set()
+    const track = (task) => {
+      inFlight.add(task)
+      task.finally(() => inFlight.delete(task))
+    }
     while (!runtime.stopped) {
       const record = linkById(linkId)
       if (!record) break
@@ -457,9 +469,14 @@ export function createLanGuest({ store, runner, gate = null, log = () => {} } = 
       }
       const assignment = value?.assignment
       if (!assignment) continue
-      await runAssignment(record, assignment)
+      track(
+        runAssignment(record, assignment).catch((error) => {
+          log('lan_assignment_crashed', { assignmentId: assignment.id, error })
+        }),
+      )
       if (runtime.stopped) break
     }
+    await Promise.allSettled([...inFlight])
   }
 
   /** 宿主把「轮到某个 agent」派过来：用它自己机器上的原生 session 跑。 */

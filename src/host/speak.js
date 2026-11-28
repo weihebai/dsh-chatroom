@@ -408,6 +408,9 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
       const directory = state.bots.find((row) => row.id === bot.botId)
       if (directory) directory.lastError = String(detail).slice(0, 200)
       if (!room) return
+      // 这个人已经不在屋里了（那台机器主动离开、或掉线被清掉）：屋里没有「谁没回上来」
+      // 可指，硬发一条既是无主消息，postMessage 还会因为找不到发言人抛错。
+      if (!room.members.some((member) => member.id === bot.id)) return
       for (let index = room.messages.length - 1; index >= 0; index -= 1) {
         const message = room.messages[index]
         if (message.authorId !== bot.id) continue

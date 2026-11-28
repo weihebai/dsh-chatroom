@@ -126,6 +126,29 @@ function closedSignal(request, response) {
   })
 }
 
+/**
+ * 连接断开时把这件事告诉等待方（不是「醒一下」，是「别等了」）。
+ *
+ * 与 closedSignal 的区别：那个只让 Promise.race 结束，后台的等待还在跑 ——
+ * 而 `nextAssignment` 会在之后某一刻真的领走一条派发，然后无处投递。
+ */
+function abortOnClose(request, response) {
+  const controller = new AbortController()
+  const done = () => controller.abort()
+  if (request.destroyed || response.destroyed) done()
+  else {
+    request.once('close', done)
+    response.once('close', done)
+  }
+  return {
+    signal: controller.signal,
+    dispose() {
+      request.off('close', done)
+      response.off('close', done)
+    },
+  }
+}
+
 export function createLanHost({ store, onHumanMessage = () => {}, log = logDefault, machine = hostname(), port } = {}) {
   /** peerId → {id, machine, address, roomId, selfMemberId, since, lastSeen, agents} */
   const peers = new Map()
@@ -347,6 +370,25 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
     }
     peer.agents = nextAgents
     return { added, updated, removed }
+  }
+
+  /**
+   * 这台机器的未完成派发立刻收尾。
+   *
+   * 人走了、或者说连接被清扫了，就别再让它名下那一轮吊着等 45 秒 —— 屋里那一轮
+   * 会一直卡着（`speak.js` 要等这个 Promise 才有收尾），超时上限更是长达 30 分钟。
+   */
+  function dropPeerAssignments(peerId, { code, message }) {
+    let dropped = 0
+    for (const row of [...assignments.values()]) {
+      if (row.done || row.peerId !== peerId) continue
+      row.done = true
+      clearTimeout(row.timer)
+      assignments.delete(row.id)
+      row.reject(Object.assign(new Error(message), { code }))
+      dropped += 1
+    }
+    return dropped
   }
 
   /** 加入之后补报名单走这里：对账 + 把新投影回给那台机器。 */
@@ -717,6 +759,11 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
             }
           : null,
         createdAt: Date.now(),
+        /**
+         * 没人领走的等待窗口。这一档量的是「对面还在不在轮询」：拔线、关窗口那台机器的
+         * 派发要按时收尾（落一条「没回上来」），不能跟着排队上限挂上半小时。
+         * 真正交到它手上时会重新计时（见 nextAssignment）—— 那才量「跑了多久没动静」。
+         */
         deadline: Date.now() + assignTimeout(),
         claimedAt: null,
         done: false,
@@ -729,12 +776,21 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
     })
   }
 
-  async function nextAssignment(peerId) {
+  async function nextAssignment(peerId, signal = null) {
     const deadline = Date.now() + WAIT_MS
     for (;;) {
+      if (signal?.aborted) return null
       const row = [...assignments.values()].find((item) => !item.done && !item.claimedAt && item.peerId === peerId)
       if (row) {
         row.claimedAt = Date.now()
+        // 连接在领取的同一瞬间断了：这条没投递出去，放回队列，下一次轮询要能领到它。
+        if (signal?.aborted) {
+          row.claimedAt = null
+          return null
+        }
+        // 计时从「真的交给它」开始：这才是「对面 45 秒没回音」的意思。
+        row.deadline = Math.min(row.createdAt + MAX_ASSIGN_WAIT, Date.now() + assignTimeout())
+        arm(row)
         return {
           id: row.id,
           roomId: row.roomId,
@@ -748,8 +804,15 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
       }
       const left = deadline - Date.now()
       if (left <= 0) return null
-      await sleep(left)
+      await Promise.race([sleep(left), whenAborted(signal)])
     }
+  }
+
+  /** 连接断了就立刻结束这一轮等待（不 reject：调用方自己看 signal）。 */
+  function whenAborted(signal) {
+    if (!signal) return new Promise(() => {})
+    if (signal.aborted) return Promise.resolve()
+    return new Promise((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
   }
 
   function settleAssignment({ peerId, assignmentId, text, error, denied }) {
@@ -932,15 +995,19 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
         peer.inflight = (peer.inflight ?? 0) + 1
         let picked = null
         let why = 'value'
+        // 连接断了要真的取消这次等待：不然它会在之后某一刻领走一条派发，
+        // 而那条派发已经没人接收了（对面重连后也看不到它，只能等超时）。
+        const abortable = abortOnClose(request, response)
         try {
           why = await Promise.race([
-            nextAssignment(peer.id).then((assignment) => {
+            nextAssignment(peer.id, abortable.signal).then((assignment) => {
               picked = assignment
               return 'value'
             }),
             closedSignal(request, response),
           ])
         } finally {
+          abortable.dispose()
           peer.inflight -= 1
         }
         if (why !== 'closed') peer.lastSeen = Date.now()
@@ -1039,6 +1106,7 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
         const peer = requirePeer(input.peerId)
         peers.delete(peer.id)
         dropMessageBucket(peer.id)
+        dropPeerAssignments(peer.id, { code: 'peer_left', message: '那台机器已经离开了这间屋子。' })
         store.commit((draft) => {
           // 主动离开：席位一并忘掉。人已经明确退出这间屋，下次进来该是新客。
           removePeer(draft, { roomId: peer.roomId, peerId: peer.id, keepSeat: false })
@@ -1124,6 +1192,7 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
     for (const peer of dropped) {
       peers.delete(peer.id)
       dropMessageBucket(peer.id)
+      dropPeerAssignments(peer.id, { code: 'peer_left', message: '那台机器已经离开（或掉线被清掉了）。' })
       try {
         store.commit((draft) => {
           // 只是暂时不见了（关窗口、拔网线）：席位留着，回来还是同一个人。
