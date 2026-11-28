@@ -699,6 +699,23 @@ E4 是改动面最大的一步，放在最后做。做之前确认 C、D 节已�
 测试：`test/escalate.test.mjs` +4 条（第二轮无成员表；成员变化后重新发；600 字原文不截断；
 无主题时没有目标句、有主题时出现）。全套 213 条通过。
 
+### E2（已完成，一条未做）
+
+- `lan-host.js`：
+  - 200 行 if/else 路由 → `endpointHandlers` 表（12 个端点，按 `'方法 路径'` 查，`/lan/ping` 只按路径查）；
+    未知端点仍然 404，错误包仍然是 `{ ok: false, error: { code, message } }`。
+  - 状态码是嵌套三元 → `STATUS_BY_CODE` 表，未列出的默认 400。
+  - `joinRoom` 拆出 `roomByCode(code)`（三个「进不来」的理由）与 `adoptPeers(room, instance, address)`
+    （接管上一代 peer + 两条上限检查）。后半段的 commit 仍留在 `joinRoom` 里——
+    它是**一次** commit（成员接管、人类落座、席位同步写在同一个 draft 里），拆开会把
+    “先校验再写”变成两次写，属于改行为，不在纯重构范围。
+  - 修正 `enqueue` 里 `prompt` / `facts` 的错缩进。
+- `lan-guest.js`：`joinPayload(...)` 合并加入/重连的请求体；`leave`/`stop` 改用 `stopRuntime`；
+  删掉没有调用方的 `agentsPayload`。
+- `lan-bridge.js`：`enqueue` 的注释改成它真正做的事（只转手，原因由 speak 的失败路径落）。
+- 测试：全套 213 条全绿（lan* 子集 67 条单独跑过一遍）。diff 只动了这三个文件。
+- **未做：`linkClient(record).post(path, body)`**。见文末待决。
+
 ### E1（已完成）
 
 - `plugin.js`：
@@ -712,5 +729,10 @@ E4 是改动面最大的一步，放在最后做。做之前确认 C、D 节已�
 - 测试：`npm test` 213 条全绿。行为、错误码、返回结构都没动。
 - **diff 多了一个文件**：`test/protocol.test.mjs`。它原来用 `/case 'x.y'/` 抓宿主分支，
   改成映射表后必须同时认 `'x.y': async () =>`。那是“测试钉住了实现形状”，不是行为变了。
+- **E2 已完成部分**：路由表、状态码表、`joinRoom` 前置拆分、guest 去重；
+  `linkClient` 那一条**没做**，见下方“待决”。
 - 待决：LAN 宿主是否改为「有房间需要分享时才监听 0.0.0.0」，或增加一个开关（来自 A4）。
 - 待决：本机投影是否改为只带当前房间的完整消息（来自 D2，涉及客户端契约）。
+- 待决：`lan-guest.js` 的 12 处 `postJson(baseUrl(...) + path)` 未抽成 `linkClient`（来自 E2）。它们的 `timeoutMs` 各不相同（8s/15s/30s/40s）、
+  请求体也各自不同，机械改写只能省一个 `baseUrl` 拼接，收益很小、而一字之差就能把某条链接的超时改错；
+  留给以后真要改 guest 请求层时一起做。

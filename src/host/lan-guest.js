@@ -121,6 +121,23 @@ export function createLanGuest({ store, runner, gate = null, log = () => {} } = 
    * colorPicked 只在加入表单里真的选了颜色时为 true：宿主据此拒绝「抢别人那一档」；
    * 自动重连报的是上次坐的那一档，被占了由宿主换一档，不让重连整条断掉。
    */
+  /**
+   * `/lan/join` 的请求体。
+   *
+   * 加入与重连只差两样：颜色算不算「人挑的」，以及带哪份 agent 名单。
+   * 分开写两份的话，以后加一个字段（比如能力位）很容易只加在其中一份上。
+   */
+  function joinPayload({ code, machine, instance, color, picked, agents }) {
+    return {
+      code,
+      machine,
+      instance,
+      self: selfPayload(color, picked),
+      agents,
+      build: BUILD,
+    }
+  }
+
   const selfPayload = (color, picked) => ({
     id: store.state.self.id,
     name: store.state.self.name,
@@ -131,7 +148,6 @@ export function createLanGuest({ store, runner, gate = null, log = () => {} } = 
    * 报给宿主看的「我带谁」。agent 包里不带颜色：颜色是宿主屋里的一项座位，
    * 由宿主按空档安排。人给自己屋里的 agent 挑色走 member.update，不经过这里。
    */
-  const agentsPayload = () => store.state.bots.map((bot) => ({ id: bot.id, name: bot.name, role: bot.role }))
   /**
    * 某一间屋该报哪些 agent。默认全带；这间屋里被移出的记在 link.agentExcluded 里，
    * 这样「移出这间屋」只影响这一条链接（也就是这一间屋），agent 本体和别的房间都不动。
@@ -339,19 +355,17 @@ export function createLanGuest({ store, runner, gate = null, log = () => {} } = 
     const color = explicit ?? (isWhaleColor(existing?.color) ? existing.color : isWhaleColor(held) ? held : null)
     const value = await postJson(
       `${baseUrl(host, port)}/lan/join`,
-      {
+      // instance 就是这张 link 的 id：它落盘，桌面端重启、插件重载之后还是同一个值，
+      // 宿主靠它认出「是同一个人回来了」（见 lan-host.js 的接管逻辑）。
+      // 颜色一起报：加入表单里选过色的，colorPicked=true，宿主会拒绝「抢别人那一档」。
+      joinPayload({
         code,
         machine,
-        // 这张 link 的 id 就是「我这台现在这条连接」的稳定身份：它落盘，
-        // 桌面端重启、插件重载之后还是同一个值。宿主靠它认出「是同一个人回来了」，
-        // 而不是把旧那组留着当另一个人（见 lan-host.js 的接管逻辑）。
         instance: linkId,
-        // 名字与这间屋的虎鲸座位一起报：加入表单里选过色的，colorPicked=true，
-        // 宿主会拒绝「抢别人那一档」而不是替他换一档。
-        self: selfPayload(color, Boolean(explicit)),
+        color,
+        picked: Boolean(explicit),
         agents: agentsPayloadFor(existing),
-        build: BUILD,
-      },
+      }),
       { timeoutMs: 15_000 },
     )
     const record = {
@@ -397,16 +411,16 @@ export function createLanGuest({ store, runner, gate = null, log = () => {} } = 
       try {
         const value = await postJson(
           `${baseUrl(record.host, record.port)}/lan/join`,
-          {
+          // 重连不是「重新挑颜色」：报上次坐的那一档，colorPicked=false ——
+          // 被占了由宿主按空档安排，不让整条连接因为一个颜色断掉。
+          joinPayload({
             code: record.code,
             machine: record.machine,
             instance: record.id,
-            // 重连不是「重新挑颜色」：报上次坐的那一档，colorPicked=false ——
-            // 被占了由宿主按空档安排，不让整条连接因为一个颜色断掉。
-            self: selfPayload(record.color, false),
+            color: record.color,
+            picked: false,
             agents: agentsPayloadFor(record),
-            build: BUILD,
-          },
+          }),
           { timeoutMs: 15_000 },
         )
         runtime.failedAt = 0
@@ -807,12 +821,7 @@ export function createLanGuest({ store, runner, gate = null, log = () => {} } = 
 
   async function leave(linkId) {
     const record = linkById(linkId)
-    const runtime = runtimes.get(linkId)
-    if (runtime) {
-      runtime.stopped = true
-      runtime.controller.abort()
-      runtimes.delete(linkId)
-    }
+    stopRuntime(linkId)
     if (record && record.status !== 'gone') {
       await postJson(
         `${baseUrl(record.host, record.port)}/lan/leave`,
@@ -863,11 +872,8 @@ export function createLanGuest({ store, runner, gate = null, log = () => {} } = 
   }
 
   async function stop() {
-    for (const [linkId, runtime] of runtimes) {
-      runtime.stopped = true
-      runtime.controller.abort()
-      runtimes.delete(linkId)
-    }
+    // 复用 stopRuntime：三处「停这条链接」的动作不该各写一遍（少写一行就是泄漏一条轮询）。
+    for (const linkId of [...runtimes.keys()]) stopRuntime(linkId)
   }
 
   return { join, leave, send, read, page, rename, setColor, resume, stop, snapshotView, linkByRoom, links, announceAgents, setAgentInRoom }

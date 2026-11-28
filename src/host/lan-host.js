@@ -62,6 +62,16 @@ function sweepMs() {
   return Math.min(15_000, Math.max(500, Math.floor(peerIdle() / 3)))
 }
 
+/** 错误码 → HTTP 状态。没列出来的一律 400（说不清原因的内部错误才是 500）。 */
+const STATUS_BY_CODE = {
+  peer_unknown: 403,
+  room_not_found: 403,
+  code_required: 403,
+  too_many_tries: 429,
+  too_many_peers: 429,
+  too_many_messages: 429,
+}
+
 const logDefault = () => {}
 
 /** 端口 0 是有意义的（让系统挑一个空闲端口，测试与截图走这条），所以不能写成 `|| 4399`。 */
@@ -484,13 +494,16 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
     }
   }
 
-  function joinRoom({ code, machine: guestMachine, self, agents, build, instance: rawInstance }, address) {
+  /** 房间码 → 屋子。三个「进不来」的理由各自一个错误码，界面能直接照着说。 */
+  function roomByCode(code) {
     if (typeof code !== 'string') fail('code_required', '房间码不能为空。')
     const wanted = code.trim().toUpperCase()
     if (!wanted) fail('code_required', '房间码不能为空。')
     const room = store.state.rooms.find((row) => String(row.code ?? '').toUpperCase() === wanted)
     if (!room) fail('room_not_found', '房间码不对，或这台机器上没有这间屋子。')
     if (room.remote) fail('remote_room', '这是从别的机器同步过来的房间，不能在这里再当宿主。')
+    return room
+  }
 
     /**
      * 同一条 link 回来了（桌面端重启、插件重载）：上一代那一组不是「另一个人」，
@@ -506,7 +519,12 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
      * 上一代 peer 已经不在 map 里了（宿主自己重启过，或者断线超过清扫时间），
      * 就退回席位表：那条 link 上次离开时留下的成员 id 还在，接上去还是同一个人。
      */
-    const instance = String(rawInstance ?? '').trim().slice(0, 64)
+  /**
+   * 接管上一代 peer（同一条 link 换了个 peerId 回来），并按「接管之后」的数检查上限。
+   *
+   * 返回上一代留下的席位（成员 id 还在，重启回来还是同一个人）。
+   */
+  function adoptPeers(room, instance, address) {
     const seat = seatOf(room, instance)
     const adopted = []
     if (instance) {
@@ -518,7 +536,7 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
       }
     }
 
-    // 资源上限，按「接管之后」的数算：同一条 link 换个 peerId 回来不算新增。
+    // 资源上限：同一条 link 换个 peerId 回来不算新增，所以按接管之后数。
     const inRoom = [...peers.values()].filter((row) => row.roomId === room.id).length
     if (inRoom >= PEER_PER_ROOM_LIMIT) {
       fail('too_many_peers', `这间屋同时最多 ${PEER_PER_ROOM_LIMIT} 台机器在，等一台离开再试。`)
@@ -527,6 +545,13 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
     if (onThisAddress >= PEER_PER_ADDRESS_LIMIT) {
       fail('too_many_peers', `这个地址上同时最多 ${PEER_PER_ADDRESS_LIMIT} 台机器在，先让一台离开再试。`)
     }
+    return { seat, adopted }
+  }
+
+  function joinRoom({ code, machine: guestMachine, self, agents, build, instance: rawInstance }, address) {
+    const room = roomByCode(code)
+    const instance = String(rawInstance ?? '').trim().slice(0, 64)
+    const { seat, adopted } = adoptPeers(room, instance, address)
 
     const peerId = `p_${randomUUID().replace(/-/g, '').slice(0, 16)}`
     /**
@@ -746,7 +771,7 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
         agentId: member.botId,
         memberName: member.name,
         prompt,
-      facts,
+        facts,
         // 引发出这一轮的是谁：对面机器要在授权窗口里说清「谁要它做什么」。
         // 本机的人引出来的（from.machine 为空）就填本机名 —— 对那台机器来说，
         // 请求确实来自这台机器。
@@ -909,6 +934,230 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
     response.end(JSON.stringify({ ok: false, error: { code, message } }))
   }
 
+  /**
+   * 各端点的处理函数。`route` 只负责查表、统一错误码与响应头 ——
+   * 以前是一条 200 行的 if/else 链，加一个端点要在中间找位置、还要小心 method 判错。
+   */
+  const endpointHandlers = {
+    'POST /lan/join': async (request, response, url) => {
+      return joinWithThrottle(await readJson(request), ipOf(request))
+    },
+    'GET /lan/state': async (request, response, url) => {
+      const peer = requirePeer(url.searchParams.get('peerId'))
+      /**
+       * `since` 参数还在 URL 里（旧加入方会带），但这里**不读它**。
+       * 它是个全局修订号：拿它判「有没有新数据」既会把别的房间的动静算进来，
+       * 又能被 `since=NaN` 绕过比较、让每次请求都立刻回一整份快照（一个地址就能
+       * 把宿主序列化到打满）。现在唯一的判据是下面这句「这间屋的指纹」。
+       */
+      // 同时挂着的长轮询有上限：多的直接回当前快照（不排队等），connection 数才按得住。
+      const crowded = (peer.inflight ?? 0) >= STATE_POLL_LIMIT
+      let why = 'value'
+      if (!crowded) {
+        peer.inflight = (peer.inflight ?? 0) + 1
+        try {
+          const sig = roomSignature(getRoom(store.state, peer.roomId), peer.selfMemberId)
+          if (peer.sentSig === sig) {
+            why = await Promise.race([
+              waitRoomChange(peer, sig, WAIT_MS).then(() => 'value'),
+              closedSignal(request, response),
+            ])
+          }
+        } finally {
+          peer.inflight -= 1
+        }
+      }
+      // 连接已经断了就别再记成「刚露过面」，否则死后还能靠一次握手把清扫推迟一轮。
+      if (why !== 'closed') peer.lastSeen = Date.now()
+      return { revision: store.state.revision, snapshot: viewFor(peer), hostMachine: machine, selfMemberId: peer.selfMemberId }
+    },
+    'POST /lan/message': async (request, response, url) => {
+      const input = await readJson(request)
+      const peer = requirePeer(input.peerId)
+      // 限速在落库之前：被限的请求一句话都不进房间，也不会有 agent 回合被它引出来。
+      takeMessageToken(peer)
+      const room = getRoom(store.state, peer.roomId)
+      if (!room) fail('room_not_found', '这间屋子已经不在了。')
+      const text = textOf(input.text)
+      if (text === null) fail('bad_text', '正文只能是字符串。')
+      // 默认以「那台机器上的人」署名；带了 authorBotId 就用它名下报备过的 agent。
+      // 只在这一条连接自己的成员里找 —— 别的机器的 agent 一个都点不到，冒不了名。
+      const authorBotId = typeof input.authorBotId === 'string' ? input.authorBotId.trim().slice(0, 64) : ''
+      let authorId = peer.selfMemberId
+      if (authorBotId) {
+        const agent = room.members.find(
+          (member) => member.owner === peer.id && member.kind === 'bot' && member.botId === authorBotId,
+        )
+        if (!agent) fail('unknown_agent', '这台机器报的 agent 不在这间屋里，拒绝冒名。')
+        authorId = agent.id
+      }
+      let posted = null
+      let added = false
+      store.commit((draft) => {
+        // 同 plugin.js 的 msg.send：新增与否看 nextSeq，不看 messages.length
+        // （房间满 4000 条之后长度恒定，长度判据恒为 false）。
+        // 这里尤其要准：opKey 命中的重发如果也调 onHumanMessage，同一句话会被答两遍。
+        const beforeSeq = getRoom(draft, peer.roomId)?.nextSeq ?? 0
+        posted = postMessage(draft, {
+          roomId: peer.roomId,
+          authorId,
+          text,
+          mentions: input.mentions,
+          replyTo: input.replyTo,
+          origin: { kind: 'lan', peer: peer.address, machine: peer.machine },
+          opKey: input.opKey,
+        })
+        added = (getRoom(draft, peer.roomId)?.nextSeq ?? 0) > beforeSeq
+      })
+      // silent：只落库、不触发任何回合（完成通知走这条）。
+      if (added && posted && input.silent !== true) onHumanMessage({ roomId: peer.roomId, messageId: posted.id })
+      return { messageId: posted?.id ?? null, seq: posted?.seq ?? null, snapshot: viewFor(peer) }
+    },
+    'GET /lan/assignments': async (request, response, url) => {
+      const peer = requirePeer(url.searchParams.get('peerId'))
+      peer.inflight = (peer.inflight ?? 0) + 1
+      let picked = null
+      let why = 'value'
+      // 连接断了要真的取消这次等待：不然它会在之后某一刻领走一条派发，
+      // 而那条派发已经没人接收了（对面重连后也看不到它，只能等超时）。
+      const abortable = abortOnClose(request, response)
+      try {
+        why = await Promise.race([
+          nextAssignment(peer.id, abortable.signal).then((assignment) => {
+            picked = assignment
+            return 'value'
+          }),
+          closedSignal(request, response),
+        ])
+      } finally {
+        abortable.dispose()
+        peer.inflight -= 1
+      }
+      if (why !== 'closed') peer.lastSeen = Date.now()
+      return { assignment: picked, revision: store.state.revision }
+    },
+    'POST /lan/reply': async (request, response, url) => {
+      const input = await readJson(request)
+      const peer = requirePeer(input.peerId)
+      const denied = typeof input.denied === 'string' ? input.denied : ''
+      if (!denied && input.error === undefined && textOf(input.text) === null) {
+        fail('bad_text', '回传的正文只能是字符串。')
+      }
+      return settleAssignment({
+        peerId: peer.id,
+        assignmentId: input.assignmentId,
+        text: input.text,
+        error: input.error,
+        denied,
+      })
+    },
+    'POST /lan/hold': async (request, response, url) => {
+      /**
+       * 对面在等人点授权：把这条派发的期限往后延。
+       *
+       * 它认得自己的 assignment（peerId + assignmentId 都要对上），所以这条路由不会
+       * 变成「谁都能占住一台机器的一轮」的入口。
+       */
+      const input = await readJson(request)
+      const peer = requirePeer(input.peerId)
+      const row = assignments.get(String(input.assignmentId ?? ''))
+      if (!row || row.done) fail('assignment_expired', '这一轮已经结束了。')
+      if (row.peerId !== peer.id) fail('assignment_denied', '这条派发不属于这台机器。')
+      return extendAssignment(row, input.ms)
+    },
+    'POST /lan/messages': async (request, response, url) => {
+      /**
+       * 加入方往回翻历史。
+       *
+       * 房间只从凭据里认（peer.roomId），不看请求里说的 roomId —— 一张 peerId
+       * 只能翻到自己已经加入的那间屋子，不能借一条合法凭据去读别人的历史。
+       */
+      const input = await readJson(request)
+      const peer = requirePeer(input.peerId)
+      const room = getRoom(store.state, peer.roomId)
+      if (!room) fail('room_not_found', '这间屋子已经不在了。')
+      return pageMessages(room, { beforeSeq: input.beforeSeq, limit: input.limit })
+    },
+    'POST /lan/read': async (request, response, url) => {
+      const input = await readJson(request)
+      const peer = requirePeer(input.peerId)
+      store.commit((draft) => {
+        markRead(draft, { roomId: peer.roomId, memberId: peer.selfMemberId, seq: Number(input.seq) })
+      })
+      // 顺手把已读后的投影带回去：否则加入方本地先清零，又会被一条在途的
+      // 长轮询旧快照覆盖回去，界面上未读数会「闪回来」。
+      return { snapshot: viewFor(peer) }
+    },
+    'POST /lan/self': async (request, response, url) => {
+      const input = await readJson(request)
+      const peer = requirePeer(input.peerId)
+      const name = textOf(input.name)
+      const color = isWhaleColor(input.color) ? input.color : null
+      // 只换色、不改名也是合法的一次上报（点色块时就这样发）；两样都没有才是坏包。
+      if (name === null && !color) fail('bad_text', '名字只能是字符串。')
+      const trimmed = (name ?? '').trim().slice(0, 60)
+      // 颜色是这间屋里的座位：被同屋别人占着就回 color_taken，让他自己换一档。
+      // 跟加入时一样，先算再写：commit 里抛异常会留下「名字改了、颜色没改」的半截。
+      const roomNow = getRoom(store.state, peer.roomId)
+      if (!roomNow) fail('room_not_found', '这间屋子已经不在了。')
+      const memberNow = getMember(roomNow, peer.selfMemberId)
+      const nextColor = color
+        ? claimColor(roomNow, {
+            wanted: color,
+            current: memberNow?.color ?? null,
+            exceptId: memberNow?.id ?? null,
+            strict: true,
+          })
+        : null
+      if (trimmed || nextColor) {
+        store.commit((draft) => {
+          const room = getRoom(draft, peer.roomId)
+          const member = room ? getMember(room, peer.selfMemberId) : null
+          if (!member) return
+          if (trimmed) member.name = trimmed
+          if (nextColor) member.color = nextColor
+        })
+      }
+      // 带上新投影：加入方点一下色块要立刻看到自己换了色，不能等下一轮长轮询回来
+      // （那期间两边各显示一个颜色，比点不动更像坏了）。
+      return { renamed: Boolean(trimmed), colored: Boolean(nextColor), snapshot: viewFor(peer) }
+    },
+    'POST /lan/agents': async (request, response, url) => {
+      /**
+       * 那台机器补报名单：它刚建了一个 agent，或者改了名字/职责、删掉了一个。
+       * 宿主在这里对账，改名不动历史（消息里记的是当时的署名）。
+       */
+      const input = await readJson(request)
+      const peer = requirePeer(input.peerId)
+      return syncAgents(peer, input.agents)
+    },
+    'POST /lan/leave': async (request, response, url) => {
+      const input = await readJson(request)
+      const peer = requirePeer(input.peerId)
+      peers.delete(peer.id)
+      dropMessageBucket(peer.id)
+      dropPeerAssignments(peer.id, { code: 'peer_left', message: '那台机器已经离开了这间屋子。' })
+      store.commit((draft) => {
+        // 主动离开：席位一并忘掉。人已经明确退出这间屋，下次进来该是新客。
+        removePeer(draft, { roomId: peer.roomId, peerId: peer.id, keepSeat: false })
+      })
+      wake()
+      return { left: true }
+    },
+    '/lan/ping': async (request, response, url) => {
+      /**
+       * 不需要凭据的那个探针，顺手带上版本与装载时间。
+       *
+       * 排障时最常问的一句是「对面跑的是哪一版、还是我们刚改的那份吗」，而这份信息
+       * 恰恰只有**跑着的那台机器**知道。机器的名字本来就已经在这里报出去了，版本
+       * 比它还不敏感，所以放这儿不额外扩大暴露面。
+       */
+      // 探针要答的是「我磁盘上这份改了、跑着的进程换了没有」：每次都重新看磁盘，
+      // 不能拿装载那一刻的快照 —— 那样改完之后它永远说没变。
+      return { ok: true, hostMachine: machine, serving: Boolean(bound.port), code: codeStatusCached() }
+    }
+  }
+
   async function route(request, response) {
     const url = targetOf(request)
     if (!url) {
@@ -919,221 +1168,18 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
     let value
     try {
       if (closed) fail('disabled', '这只宿主已经停了。')
-
-      if (path === '/lan/join' && request.method === 'POST') {
-        value = joinWithThrottle(await readJson(request), ipOf(request))
-      } else if (path === '/lan/state' && request.method === 'GET') {
-        const peer = requirePeer(url.searchParams.get('peerId'))
-        /**
-         * `since` 参数还在 URL 里（旧加入方会带），但这里**不读它**。
-         * 它是个全局修订号：拿它判「有没有新数据」既会把别的房间的动静算进来，
-         * 又能被 `since=NaN` 绕过比较、让每次请求都立刻回一整份快照（一个地址就能
-         * 把宿主序列化到打满）。现在唯一的判据是下面这句「这间屋的指纹」。
-         */
-        // 同时挂着的长轮询有上限：多的直接回当前快照（不排队等），connection 数才按得住。
-        const crowded = (peer.inflight ?? 0) >= STATE_POLL_LIMIT
-        let why = 'value'
-        if (!crowded) {
-          peer.inflight = (peer.inflight ?? 0) + 1
-          try {
-            const sig = roomSignature(getRoom(store.state, peer.roomId), peer.selfMemberId)
-            if (peer.sentSig === sig) {
-              why = await Promise.race([
-                waitRoomChange(peer, sig, WAIT_MS).then(() => 'value'),
-                closedSignal(request, response),
-              ])
-            }
-          } finally {
-            peer.inflight -= 1
-          }
-        }
-        // 连接已经断了就别再记成「刚露过面」，否则死后还能靠一次握手把清扫推迟一轮。
-        if (why !== 'closed') peer.lastSeen = Date.now()
-        value = { revision: store.state.revision, snapshot: viewFor(peer), hostMachine: machine, selfMemberId: peer.selfMemberId }
-      } else if (path === '/lan/message' && request.method === 'POST') {
-        const input = await readJson(request)
-        const peer = requirePeer(input.peerId)
-        // 限速在落库之前：被限的请求一句话都不进房间，也不会有 agent 回合被它引出来。
-        takeMessageToken(peer)
-        const room = getRoom(store.state, peer.roomId)
-        if (!room) fail('room_not_found', '这间屋子已经不在了。')
-        const text = textOf(input.text)
-        if (text === null) fail('bad_text', '正文只能是字符串。')
-        // 默认以「那台机器上的人」署名；带了 authorBotId 就用它名下报备过的 agent。
-        // 只在这一条连接自己的成员里找 —— 别的机器的 agent 一个都点不到，冒不了名。
-        const authorBotId = typeof input.authorBotId === 'string' ? input.authorBotId.trim().slice(0, 64) : ''
-        let authorId = peer.selfMemberId
-        if (authorBotId) {
-          const agent = room.members.find(
-            (member) => member.owner === peer.id && member.kind === 'bot' && member.botId === authorBotId,
-          )
-          if (!agent) fail('unknown_agent', '这台机器报的 agent 不在这间屋里，拒绝冒名。')
-          authorId = agent.id
-        }
-        let posted = null
-        let added = false
-        store.commit((draft) => {
-          // 同 plugin.js 的 msg.send：新增与否看 nextSeq，不看 messages.length
-          // （房间满 4000 条之后长度恒定，长度判据恒为 false）。
-          // 这里尤其要准：opKey 命中的重发如果也调 onHumanMessage，同一句话会被答两遍。
-          const beforeSeq = getRoom(draft, peer.roomId)?.nextSeq ?? 0
-          posted = postMessage(draft, {
-            roomId: peer.roomId,
-            authorId,
-            text,
-            mentions: input.mentions,
-            replyTo: input.replyTo,
-            origin: { kind: 'lan', peer: peer.address, machine: peer.machine },
-            opKey: input.opKey,
-          })
-          added = (getRoom(draft, peer.roomId)?.nextSeq ?? 0) > beforeSeq
-        })
-        // silent：只落库、不触发任何回合（完成通知走这条）。
-        if (added && posted && input.silent !== true) onHumanMessage({ roomId: peer.roomId, messageId: posted.id })
-        value = { messageId: posted?.id ?? null, seq: posted?.seq ?? null, snapshot: viewFor(peer) }
-      } else if (path === '/lan/assignments' && request.method === 'GET') {
-        const peer = requirePeer(url.searchParams.get('peerId'))
-        peer.inflight = (peer.inflight ?? 0) + 1
-        let picked = null
-        let why = 'value'
-        // 连接断了要真的取消这次等待：不然它会在之后某一刻领走一条派发，
-        // 而那条派发已经没人接收了（对面重连后也看不到它，只能等超时）。
-        const abortable = abortOnClose(request, response)
-        try {
-          why = await Promise.race([
-            nextAssignment(peer.id, abortable.signal).then((assignment) => {
-              picked = assignment
-              return 'value'
-            }),
-            closedSignal(request, response),
-          ])
-        } finally {
-          abortable.dispose()
-          peer.inflight -= 1
-        }
-        if (why !== 'closed') peer.lastSeen = Date.now()
-        value = { assignment: picked, revision: store.state.revision }
-      } else if (path === '/lan/reply' && request.method === 'POST') {
-        const input = await readJson(request)
-        const peer = requirePeer(input.peerId)
-        const denied = typeof input.denied === 'string' ? input.denied : ''
-        if (!denied && input.error === undefined && textOf(input.text) === null) {
-          fail('bad_text', '回传的正文只能是字符串。')
-        }
-        value = settleAssignment({
-          peerId: peer.id,
-          assignmentId: input.assignmentId,
-          text: input.text,
-          error: input.error,
-          denied,
-        })
-      } else if (path === '/lan/hold' && request.method === 'POST') {
-        /**
-         * 对面在等人点授权：把这条派发的期限往后延。
-         *
-         * 它认得自己的 assignment（peerId + assignmentId 都要对上），所以这条路由不会
-         * 变成「谁都能占住一台机器的一轮」的入口。
-         */
-        const input = await readJson(request)
-        const peer = requirePeer(input.peerId)
-        const row = assignments.get(String(input.assignmentId ?? ''))
-        if (!row || row.done) fail('assignment_expired', '这一轮已经结束了。')
-        if (row.peerId !== peer.id) fail('assignment_denied', '这条派发不属于这台机器。')
-        value = extendAssignment(row, input.ms)
-      } else if (path === '/lan/messages' && request.method === 'POST') {
-        /**
-         * 加入方往回翻历史。
-         *
-         * 房间只从凭据里认（peer.roomId），不看请求里说的 roomId —— 一张 peerId
-         * 只能翻到自己已经加入的那间屋子，不能借一条合法凭据去读别人的历史。
-         */
-        const input = await readJson(request)
-        const peer = requirePeer(input.peerId)
-        const room = getRoom(store.state, peer.roomId)
-        if (!room) fail('room_not_found', '这间屋子已经不在了。')
-        value = pageMessages(room, { beforeSeq: input.beforeSeq, limit: input.limit })
-      } else if (path === '/lan/read' && request.method === 'POST') {
-        const input = await readJson(request)
-        const peer = requirePeer(input.peerId)
-        store.commit((draft) => {
-          markRead(draft, { roomId: peer.roomId, memberId: peer.selfMemberId, seq: Number(input.seq) })
-        })
-        // 顺手把已读后的投影带回去：否则加入方本地先清零，又会被一条在途的
-        // 长轮询旧快照覆盖回去，界面上未读数会「闪回来」。
-        value = { snapshot: viewFor(peer) }
-      } else if (path === '/lan/self' && request.method === 'POST') {
-        const input = await readJson(request)
-        const peer = requirePeer(input.peerId)
-        const name = textOf(input.name)
-        const color = isWhaleColor(input.color) ? input.color : null
-        // 只换色、不改名也是合法的一次上报（点色块时就这样发）；两样都没有才是坏包。
-        if (name === null && !color) fail('bad_text', '名字只能是字符串。')
-        const trimmed = (name ?? '').trim().slice(0, 60)
-        // 颜色是这间屋里的座位：被同屋别人占着就回 color_taken，让他自己换一档。
-        // 跟加入时一样，先算再写：commit 里抛异常会留下「名字改了、颜色没改」的半截。
-        const roomNow = getRoom(store.state, peer.roomId)
-        if (!roomNow) fail('room_not_found', '这间屋子已经不在了。')
-        const memberNow = getMember(roomNow, peer.selfMemberId)
-        const nextColor = color
-          ? claimColor(roomNow, {
-              wanted: color,
-              current: memberNow?.color ?? null,
-              exceptId: memberNow?.id ?? null,
-              strict: true,
-            })
-          : null
-        if (trimmed || nextColor) {
-          store.commit((draft) => {
-            const room = getRoom(draft, peer.roomId)
-            const member = room ? getMember(room, peer.selfMemberId) : null
-            if (!member) return
-            if (trimmed) member.name = trimmed
-            if (nextColor) member.color = nextColor
-          })
-        }
-        // 带上新投影：加入方点一下色块要立刻看到自己换了色，不能等下一轮长轮询回来
-        // （那期间两边各显示一个颜色，比点不动更像坏了）。
-        value = { renamed: Boolean(trimmed), colored: Boolean(nextColor), snapshot: viewFor(peer) }
-      } else if (path === '/lan/agents' && request.method === 'POST') {
-        /**
-         * 那台机器补报名单：它刚建了一个 agent，或者改了名字/职责、删掉了一个。
-         * 宿主在这里对账，改名不动历史（消息里记的是当时的署名）。
-         */
-        const input = await readJson(request)
-        const peer = requirePeer(input.peerId)
-        value = syncAgents(peer, input.agents)
-      } else if (path === '/lan/leave' && request.method === 'POST') {
-        const input = await readJson(request)
-        const peer = requirePeer(input.peerId)
-        peers.delete(peer.id)
-        dropMessageBucket(peer.id)
-        dropPeerAssignments(peer.id, { code: 'peer_left', message: '那台机器已经离开了这间屋子。' })
-        store.commit((draft) => {
-          // 主动离开：席位一并忘掉。人已经明确退出这间屋，下次进来该是新客。
-          removePeer(draft, { roomId: peer.roomId, peerId: peer.id, keepSeat: false })
-        })
-        wake()
-        value = { left: true }
-      } else if (path === '/lan/ping') {
-        /**
-         * 不需要凭据的那个探针，顺手带上版本与装载时间。
-         *
-         * 排障时最常问的一句是「对面跑的是哪一版、还是我们刚改的那份吗」，而这份信息
-         * 恰恰只有**跑着的那台机器**知道。机器的名字本来就已经在这里报出去了，版本
-         * 比它还不敏感，所以放这儿不额外扩大暴露面。
-         */
-        // 探针要答的是「我磁盘上这份改了、跑着的进程换了没有」：每次都重新看磁盘，
-        // 不能拿装载那一刻的快照 —— 那样改完之后它永远说没变。
-        value = { ok: true, hostMachine: machine, serving: Boolean(bound.port), code: codeStatusCached() }
-      } else {
+      // 先按「方法 + 路径」查，再退回只按路径查（`/lan/ping` 不分方法）。
+      const handler = endpointHandlers[`${request.method} ${path}`] ?? endpointHandlers[path]
+      if (!handler) {
         response.writeHead(404, { 'content-type': 'application/json; charset=utf-8' })
         response.end(JSON.stringify({ ok: false, error: { code: 'not_found', message: '没有这个端点。' } }))
         return
       }
+      value = await handler(request, response, url)
     } catch (error) {
       const code = typeof error?.code === 'string' ? error.code : 'internal_error'
-      const throttled = code === 'too_many_tries' || code === 'too_many_peers' || code === 'too_many_messages'
-      const status = code === 'peer_unknown' || code === 'room_not_found' || code === 'code_required' ? 403 : throttled ? 429 : 400
+      // 错误码 → HTTP 状态：一张表比嵌套三元好读，也不会漏掉新加的那几个码。
+      const status = STATUS_BY_CODE[code] ?? 400
       if (response.destroyed || response.writableEnded) return
       response.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
       response.end(JSON.stringify({ ok: false, error: { code, message: String(error?.message ?? code).slice(0, 300) } }))

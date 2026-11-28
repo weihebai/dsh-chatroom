@@ -32,7 +32,10 @@ export function createLanBridge({ store, runner, gate = null, log = () => {}, ma
     })
   }
 
-  /** 宿主不在（没起来/端占用）时也要给出可读原因，而不是静默没有反应。 */
+  /**
+   * 把一轮派发转给宿主。这里只是转手：宿主不在时那句可读的原因由
+   * `speak.js` 的失败路径落到房间里，不在这里拼。
+   */
   function enqueue(args) {
     return host.enqueue(args)
   }
