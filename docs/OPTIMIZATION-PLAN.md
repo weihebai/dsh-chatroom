@@ -548,5 +548,24 @@ E4 是改动面最大的一步，放在最后做。做之前确认 C、D 节已�
 - **未测的一项**：「丢掉旧 revision 快照」。`applyRemote` 只在内部被长轮询/回执调用，
   测试里没法控制两份快照的到达顺序，所以只做了代码审查，没有用例。
 
+### C1（已完成）
+
+- **pending 按 `opKey` 增删**（`dropPending`）：以前 `msg.send` 成功就把所有 `msg.send` 的
+  pending 整批删掉（连发两句时前一句的响应会删掉后一句的气泡），失败更清空所有房间的 pending。
+- **发送失败把原文放回草稿**：`command()` 的 catch 里找回这一条 pending 的 `text` 并写回该房间的
+  草稿（草稿里已经有别人在打的内容时，把失败的原文放在前面、不覆盖）。真实流程里输入框在
+  发送前就清了草稿，所以这里恢复出来的就是人刚打的那句。
+- **切房间清掉「属于某一间屋」的临时界面状态**：`RoomsPanel` 里按 `snapshot.activeRoomId`
+  变化清 `confirmDissolve` / `agentForm` / `pickingAgent` / `inviteOpen`。
+  并且 `confirmDissolve` 现在存的是**房间 id** 而不是 `true`，`agentForm` 里也带上 `roomId`：
+  执行前核对一次，切过房间就作废 —— 以前在 A 屋点解散、切到 B 屋再点确定，解散的是 B 屋。
+- **错误行只出现一次**：agent 表单里那行「保存失败」原来渲染了两遍（cwd 输入框前后各一处），
+  删掉一处；类名从被消息占用的 `.cr-error` 换成 `.cr-form-error` 并补了样式（`--cr-danger`）。
+- 测试：新增 `test/client-send.test.mjs`（2 条，用 `client-notice` 同款 store 桩）：
+  连发两句时前一句成功不清后一句的气泡；失败后原文回到草稿、别的房间的 pending 不受影响。
+  已确认两条在旧 `lib/client.js` 上失败。「切房间清状态」这一段依赖 `useEffect`，
+  而这个桩里 `useEffect` 是空实现，所以**没有自动用例**，需要人工在 GUI 里点一遍
+  （`/todo` 那条验收建议照这个顺序：A 屋点解散 → 切 B 屋 → 检查确认框已消失）。
+
 - 待决：LAN 宿主是否改为「有房间需要分享时才监听 0.0.0.0」，或增加一个开关（来自 A4）。
 - 待决：本机投影是否改为只带当前房间的完整消息（来自 D2，涉及客户端契约）。
