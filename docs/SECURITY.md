@@ -55,8 +55,16 @@
 
 共同约束：
 
+- **资源上限**：房间码是门票，不是「可以无限次进来」的许可。一间屋同时最多 16 台机器在线、
+  同一个来源地址最多 4 台（`too_many_peers`，429）；每台机器发言 10 秒内最多 10 条
+  （`too_many_messages`，429，被限的话一句都不落库、也不引出 agent 回合）；同一台机器同时
+  最多挂 2 条 `/lan/state` 长轮询，多的直接回当前快照；`server.maxConnections = 128`。
+  房间码用 `crypto.randomInt` 取，不用可预测的 `Math.random`。
+- `/lan/ping` 的代码指纹在 1 秒内复用上一次的结果：它不需要凭据，而一次探测是十来个 `stat`。
+  窗口只取 1 秒，是为了让「改完文件立刻再探一次」仍然说真话。
 - 未知路径 404，请求体必须是 JSON 且不超过 256 KB（超了 `too_large`），畸形请求行 400。
-- `peer_unknown` / `room_not_found` / `code_required` 一律 403，其余错误 400；说不清原因的内部错误
+- `peer_unknown` / `room_not_found` / `code_required` 一律 403，`too_many_tries` /
+  `too_many_peers` / `too_many_messages` 一律 429，其余错误 400；说不清原因的内部错误
   回 500 且不带堆栈。
 - **不看请求头里的 `Host`**：它由请求方决定，`Host: [` 这类畸形值会让 `new URL` 抛
   `ERR_INVALID_URL`。base 写死，畸形包一个都带不走进程。

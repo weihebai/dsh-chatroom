@@ -16,7 +16,7 @@ import {
 import { ASSIGN_TIMEOUT, MAX_BODY, PEER_IDLE, WAIT_MS, fail, lanAddresses } from './lan.js'
 import { pageMessages, projectForPeer, roomSignature } from './project.js'
 import { claimColor, isWhaleColor } from './palette.js'
-import { code, codeStatus } from './code.js'
+import { code, codeStatusCached } from './code.js'
 
 /**
  * LAN 宿主：这台机器上的房间让局域网里另一台机器加入。
@@ -377,6 +377,51 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
   const JOIN_LIMIT = 12
   const joinFails = new Map()
 
+  /**
+   * 资源上限。这一面是对整个局域网开着的，光有房间码不够：码一旦被人知道（贴到群里、
+   * 截图里），不设上限就能同时挂上几百台机器 —— 每台都占一个 peer、一个成员，还都能
+   * 刷消息驱动 agent 回合。三道闸分开，各自有明确的拒绝理由：
+   *
+   *   - 一间屋里同时在线几台；
+   *   - 同一个来源地址能占几个（一个人开一堆实例不该挤掉整间屋子）；
+   *   - 每台机器的发言速率（见 takeMessageToken）。
+   */
+  const PEER_PER_ROOM_LIMIT = 16
+  const PEER_PER_ADDRESS_LIMIT = 4
+  /** 令牌桶：每台机器 10 秒内最多 10 条，够正常聊天，不够刷屏。 */
+  const MESSAGE_BURST = 10
+  const MESSAGE_WINDOW_MS = 10_000
+  /** 同一台机器最多同时挂几条长轮询；多的直接回当前快照，把连接数按住。 */
+  const STATE_POLL_LIMIT = 2
+  /** 一条 TCP 连接一个请求，128 足够十来台机器轮询，又不至于被一个进程占满。 */
+  const MAX_CONNECTIONS = 128
+
+  const messageBuckets = new Map()
+
+  function dropMessageBucket(peerId) {
+    messageBuckets.delete(peerId)
+  }
+
+  /**
+   * 领一枚发言令牌。桶按 peerId 分，容量 MESSAGE_BURST，按时间匀速回填。
+   *
+   * 限的是「同一台机器刷屏」，不是正常说话：10 秒 10 条对聊天足够。
+   * 被限的请求不落库、也不触发回合，所以刷屏拿不到任何模型调用。
+   */
+  function takeMessageToken(peer) {
+    const now = Date.now()
+    const row = messageBuckets.get(peer.id) ?? { tokens: MESSAGE_BURST, at: now }
+    const refill = ((now - row.at) / MESSAGE_WINDOW_MS) * MESSAGE_BURST
+    row.tokens = Math.min(MESSAGE_BURST, row.tokens + refill)
+    row.at = now
+    if (row.tokens < 1) {
+      messageBuckets.set(peer.id, row)
+      fail('too_many_messages', '这台机器发言太快了，缓一下再发。')
+    }
+    row.tokens -= 1
+    messageBuckets.set(peer.id, row)
+  }
+
   function joinWithThrottle(input, address) {
     const now = Date.now()
     const key = String(address || 'unknown')
@@ -425,8 +470,19 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
       for (const other of [...peers.values()]) {
         if (other.roomId !== room.id || other.instance !== instance) continue
         peers.delete(other.id)
+        dropMessageBucket(other.id)
         adopted.push(other)
       }
+    }
+
+    // 资源上限，按「接管之后」的数算：同一条 link 换个 peerId 回来不算新增。
+    const inRoom = [...peers.values()].filter((row) => row.roomId === room.id).length
+    if (inRoom >= PEER_PER_ROOM_LIMIT) {
+      fail('too_many_peers', `这间屋同时最多 ${PEER_PER_ROOM_LIMIT} 台机器在，等一台离开再试。`)
+    }
+    const onThisAddress = [...peers.values()].filter((row) => row.address === address).length
+    if (onThisAddress >= PEER_PER_ADDRESS_LIMIT) {
+      fail('too_many_peers', `这个地址上同时最多 ${PEER_PER_ADDRESS_LIMIT} 台机器在，先让一台离开再试。`)
     }
 
     const peerId = `p_${randomUUID().replace(/-/g, '').slice(0, 16)}`
@@ -804,20 +860,28 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
         value = joinWithThrottle(await readJson(request), ipOf(request))
       } else if (path === '/lan/state' && request.method === 'GET') {
         const peer = requirePeer(url.searchParams.get('peerId'))
-        peer.inflight = (peer.inflight ?? 0) + 1
+        /**
+         * `since` 参数还在 URL 里（旧加入方会带），但这里**不读它**。
+         * 它是个全局修订号：拿它判「有没有新数据」既会把别的房间的动静算进来，
+         * 又能被 `since=NaN` 绕过比较、让每次请求都立刻回一整份快照（一个地址就能
+         * 把宿主序列化到打满）。现在唯一的判据是下面这句「这间屋的指纹」。
+         */
+        // 同时挂着的长轮询有上限：多的直接回当前快照（不排队等），connection 数才按得住。
+        const crowded = (peer.inflight ?? 0) >= STATE_POLL_LIMIT
         let why = 'value'
-        try {
-          // since 只当一个过时的提示保留：醒来的判据必须是「这间屋」有没有变，
-          // 否则宿主上别的房间说一句话，这台机器也会被叫醒去拉一份用不上的快照。
-          const sig = roomSignature(getRoom(store.state, peer.roomId), peer.selfMemberId)
-          if (peer.sentSig === sig) {
-            why = await Promise.race([
-              waitRoomChange(peer, sig, WAIT_MS).then(() => 'value'),
-              closedSignal(request, response),
-            ])
+        if (!crowded) {
+          peer.inflight = (peer.inflight ?? 0) + 1
+          try {
+            const sig = roomSignature(getRoom(store.state, peer.roomId), peer.selfMemberId)
+            if (peer.sentSig === sig) {
+              why = await Promise.race([
+                waitRoomChange(peer, sig, WAIT_MS).then(() => 'value'),
+                closedSignal(request, response),
+              ])
+            }
+          } finally {
+            peer.inflight -= 1
           }
-        } finally {
-          peer.inflight -= 1
         }
         // 连接已经断了就别再记成「刚露过面」，否则死后还能靠一次握手把清扫推迟一轮。
         if (why !== 'closed') peer.lastSeen = Date.now()
@@ -825,6 +889,8 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
       } else if (path === '/lan/message' && request.method === 'POST') {
         const input = await readJson(request)
         const peer = requirePeer(input.peerId)
+        // 限速在落库之前：被限的请求一句话都不进房间，也不会有 agent 回合被它引出来。
+        takeMessageToken(peer)
         const room = getRoom(store.state, peer.roomId)
         if (!room) fail('room_not_found', '这间屋子已经不在了。')
         const text = textOf(input.text)
@@ -966,6 +1032,7 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
         const input = await readJson(request)
         const peer = requirePeer(input.peerId)
         peers.delete(peer.id)
+        dropMessageBucket(peer.id)
         store.commit((draft) => {
           // 主动离开：席位一并忘掉。人已经明确退出这间屋，下次进来该是新客。
           removePeer(draft, { roomId: peer.roomId, peerId: peer.id, keepSeat: false })
@@ -982,7 +1049,7 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
          */
         // 探针要答的是「我磁盘上这份改了、跑着的进程换了没有」：每次都重新看磁盘，
         // 不能拿装载那一刻的快照 —— 那样改完之后它永远说没变。
-        value = { ok: true, hostMachine: machine, serving: Boolean(bound.port), code: codeStatus() }
+        value = { ok: true, hostMachine: machine, serving: Boolean(bound.port), code: codeStatusCached() }
       } else {
         response.writeHead(404, { 'content-type': 'application/json; charset=utf-8' })
         response.end(JSON.stringify({ ok: false, error: { code: 'not_found', message: '没有这个端点。' } }))
@@ -990,7 +1057,8 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
       }
     } catch (error) {
       const code = typeof error?.code === 'string' ? error.code : 'internal_error'
-      const status = code === 'peer_unknown' || code === 'room_not_found' || code === 'code_required' ? 403 : code === 'too_many_tries' ? 429 : 400
+      const throttled = code === 'too_many_tries' || code === 'too_many_peers' || code === 'too_many_messages'
+      const status = code === 'peer_unknown' || code === 'room_not_found' || code === 'code_required' ? 403 : throttled ? 429 : 400
       if (response.destroyed || response.writableEnded) return
       response.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
       response.end(JSON.stringify({ ok: false, error: { code, message: String(error?.message ?? code).slice(0, 300) } }))
@@ -1049,6 +1117,7 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
     const dropped = [...peers.values()].filter((peer) => !alive(peer, now))
     for (const peer of dropped) {
       peers.delete(peer.id)
+      dropMessageBucket(peer.id)
       try {
         store.commit((draft) => {
           // 只是暂时不见了（关窗口、拔网线）：席位留着，回来还是同一个人。
@@ -1096,6 +1165,7 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
         swallowed(error)
       }
     })
+    next.maxConnections = MAX_CONNECTIONS
     try {
       await new Promise((resolve, reject) => {
         const onError = (error) => {

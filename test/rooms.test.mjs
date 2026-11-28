@@ -50,6 +50,18 @@ test('房间码不会撞车', () => {
   }
 })
 
+test('房间码是进屋的凭据：不用 Math.random 取（伪随机可预测）', () => {
+  const original = Math.random
+  Math.random = () => {
+    throw new Error('房间码不该再用 Math.random')
+  }
+  try {
+    for (let i = 0; i < 50; i += 1) assert.match(newRoomCode(), /^[2-9A-HJ-NP-Z]{6}$/)
+  } finally {
+    Math.random = original
+  }
+})
+
 test('成员：agent 与人都能进来，重复加入不产生第二份', () => {
   const { state, room } = setup()
   const bot = addBot(state, room, 'Claude')

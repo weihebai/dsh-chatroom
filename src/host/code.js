@@ -99,3 +99,23 @@ export function codeStatus() {
     stale: isStale(newest, appliedAt),
   }
 }
+
+/**
+ * `/lan/ping` 用的节流版。
+ *
+ * 这个端点不需要凭据，同网段谁都能打，而一次 `codeStatus()` 是十来个 stat。不节流的话，
+ * 一个地址就能让主线程一直在做同步文件 IO。
+ *
+ * 窗口只有 1 秒，不是几分钟：stale 的全部价值就是「改完文件立刻再探一次就能看出来」，
+ * 窗口一长，人刚存完盘就探测会看到「没变」，那正是它要排除的假象。
+ * 1 秒既能挡住刷屏，又不会让一次手动的探测说谎。
+ */
+const PING_STATUS_TTL = 1000
+let pingStatus = { at: 0, value: null }
+
+export function codeStatusCached(maxAgeMs = PING_STATUS_TTL) {
+  const now = Date.now()
+  if (pingStatus.value && now - pingStatus.at < maxAgeMs) return pingStatus.value
+  pingStatus = { at: now, value: codeStatus() }
+  return pingStatus.value
+}

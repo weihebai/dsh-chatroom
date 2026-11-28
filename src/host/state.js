@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { randomInt, randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { freeWhale, isWhaleColor } from './palette.js'
@@ -203,13 +203,19 @@ export class Store {
 
 export const newId = (prefix) => `${prefix}_${randomUUID().replace(/-/g, '').slice(0, 12)}`
 
-/** 房间码：去掉容易看错的 0/O/1/I，6 位，念得出来、抄得下来。 */
+/**
+ * 房间码：去掉容易看错的 0/O/1/I，6 位，念得出来、抄得下来。
+ *
+ * 它是进屋的凭据，所以用 `crypto.randomInt` 取，不用 `Math.random` —— 后者是可预测的
+ * 伪随机，猜码的人本来就已经能对着 4399 打满速。兜底那一档也走同一个字母表：
+ * `randomUUID` 的十六进制只有 16 个字符可选，取 6 位比正式路径少 64 倍的取值空间。
+ */
 export function newRoomCode(taken = new Set()) {
   const alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
+  const pick = () => Array.from({ length: 6 }, () => alphabet[randomInt(alphabet.length)]).join('')
   for (let attempt = 0; attempt < 200; attempt += 1) {
-    let code = ''
-    for (let i = 0; i < 6; i += 1) code += alphabet[Math.floor(Math.random() * alphabet.length)]
+    const code = pick()
     if (!taken.has(code)) return code
   }
-  return randomUUID().slice(0, 6).toUpperCase()
+  return pick()
 }

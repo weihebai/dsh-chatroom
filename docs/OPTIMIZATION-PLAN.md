@@ -378,5 +378,28 @@ E4 是改动面最大的一步，放在最后做。做之前确认 C、D 节已�
 - **已顺手修（文档不符）**：`ARCHITECTURE.md` 原写 `/lan/hold` 上限「180s/次、300s/轮」，
   代码是「单次 ≤180s、从入队算起总计 ≤`MAX_ASSIGN_WAIT` = 30 分钟」，文档已按代码改正。
 
+### A3+A4（已完成）
+
+- 上限：每间屋 16 台（`PEER_PER_ROOM_LIMIT`）、每个来源地址 4 台（`PEER_PER_ADDRESS_LIMIT`）、
+  每台机器 10 秒 10 条（令牌桶 `MESSAGE_BURST` / `MESSAGE_WINDOW_MS`）、
+  每台机器同时 2 条长轮询（`STATE_POLL_LIMIT`，多的直接回当前快照）、
+  `server.maxConnections = 128`。全部按「接管旧 peer 之后」的计数判断，重连不算新增。
+- 超限错误码统一 `too_many_peers` / `too_many_messages`，状态码 429（`throttled` 一组）。
+  令牌桶在落库之前扣，被限的那条一句话都不进房间、也引不出 agent 回合。
+- **`since` 现在完全不被读取**：A1 已把判据换成「这间屋的指纹」，`since=NaN` 那条放大路径
+  随之消失。参数仍留在 URL 里（旧加入方会带），注释里写清了为什么不能再拿它比较。
+- `newRoomCode` 改用 `crypto.randomInt`，兜底那档也用同一个字母表（原先 `randomUUID().slice(0,6)`
+  只有 16^6 种取值）。
+- **ping 没按评审建议裁剪字段**：`code.status` 那几项（`stale`/`newestMtime`/`loadedAt`）是
+  `README` 里排障流程和 `test/lan.test.mjs`、`test/code-stamp.test.mjs` 依赖的东西，裁掉就把
+  「跑的是不是当前代码」这个唯一能力砍了。只加了缓存。
+- **缓存窗口取 1 秒，不是计划里写的 5 秒**：`stale` 的价值是「存完盘立刻再探一次」，
+  5 秒窗口会让这个动作看到「没变」，正是它要排除的假象；1 秒足以挡住刷屏。
+  `codeStatus()` 保持每次重新看盘（`test/code-stamp.test.mjs` 的语义不变），
+  新增的 `codeStatusCached()` 只给 ping 用。
+- 新增 5 条测试（`test/lan-ratelimit.test.mjs` 4 条 + `test/rooms.test.mjs` 1 条：把
+  `Math.random` 换成抛异常的函数，房间码照样生成）。已确认「房间上限 / 地址上限 / 发言限速 /
+  ping 缓存」这 4 条在关掉实现后失败。
+
 - 待决：LAN 宿主是否改为「有房间需要分享时才监听 0.0.0.0」，或增加一个开关（来自 A4）。
 - 待决：本机投影是否改为只带当前房间的完整消息（来自 D2，涉及客户端契约）。
