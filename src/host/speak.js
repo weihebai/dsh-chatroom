@@ -306,6 +306,82 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
     })
   }
 
+  /**
+   * 驱动一次发言：本机授权 → 派发或本机执行 → 拿到文本。
+   *
+   * 返回 null 表示这一轮不该继续（授权被拒 / 被停 / 关插件）—— 调用方直接收手，
+   * 不落消息、也不当失败。
+   */
+  async function driveTurn({ roomId, botId, bot, roomNow, remote, external, speakerBot, controller, trigger, facts, mode, prompt }) {
+    // 本机授权：这句话是别的机器上的人/agent 引出来的，那就先问本机的人。
+    // 本机的人自己 @、自己点重试、自己点全员轮次都不问 —— 否则每句都要点一次。
+    if (!remote && gate && trigger?.kind === 'lan') {
+      setActivity(roomId, { awaiting: bot.name })
+      let verdict
+      try {
+        verdict = await gate.check({
+          roomId,
+          roomName: roomNow.name,
+          agentName: bot.name,
+          prompt,
+          from: trigger,
+          signal: controller.signal,
+        })
+      } finally {
+        setActivity(roomId, { awaiting: null })
+      }
+      if (!verdict.ok) {
+        if (verdict.reason === 'cancelled' || verdict.reason === 'closed') return null
+        // 只读 / 拒绝 / 超时：屋里留一条说明（notice），不是失败占位 ——
+        // 模型没坏、网络没坏，是这台机器没授权。
+        postDecline(roomId, botId, bot.name, verdict.reason)
+        return null
+      }
+    }
+    // 授权过了才算「这份固定上下文已经发进这个会话」。
+    if (!remote && speakerBot?.sessionId && mode) promptFingerprints.set(speakerBot.sessionId, mode.fingerprint)
+    if (remote) {
+      if (typeof dispatchRemote !== 'function') {
+        fail('lan_unavailable', '这台机器没有连上局域网，无法请远程 agent 发言。')
+      }
+      const result = await withAbort(
+        dispatchRemote({ roomId, member: bot, prompt, facts, from: trigger, signal: controller.signal }),
+        controller.signal,
+      )
+      return result?.text
+    }
+    if (external) {
+      return (
+        await runner.say(
+          { id: speakerBot.id, sessionId: speakerBot.sessionId, cwd: speakerBot.cwd ?? undefined, external: true },
+          prompt,
+          { signal: controller.signal },
+        )
+      ).text
+    }
+    return (await runner.say({ ...speakerBot, cwd: speakerBot.cwd ?? undefined }, prompt, { signal: controller.signal })).text
+  }
+
+  /** 这条回复 @ 了谁，就在层数与预算允许的范围内继续传给谁。 */
+  async function relay({ roomId, fresh, depth, budget, spoke, token, trigger, stall }) {
+    const created = fresh.messages.at(-1)
+    const targets = mentionedBots(fresh, created)
+    if (depth < fresh.rules.maxDepth && budget.left > 0) {
+      for (const target of targets) {
+        if (budget.left <= 0) {
+          if (stall) stall.budget = true
+          break
+        }
+        // 这一轮已经被「停下」了：接力也别再往下传。
+        if (epochs.get(roomId) !== token) break
+        await speakOne({ roomId, botId: target.id, at: 'mention', depth: depth + 1, budget, spoke, token, trigger, stall })
+      }
+    } else if (targets.length && stall) {
+      // 到了接力层数上限：还有 @ 没传下去，界面要能说清是「层数到顶」而不是没人理。
+      stall.depth = true
+    }
+  }
+
   async function speakOne({ roomId, botId, at, depth, budget, spoke, token, trigger = null, stall = null }) {
     if (budget.left <= 0) return
     // 一轮之内同一个人只说一次：主持人的 @ 和全员队列点到同一个人时，
@@ -347,72 +423,24 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
         selfKey: remote ? facts.selfKey : 'host',
         compactMembers: !remote && mode.compactMembers,
       })
-      // 本机授权：这句话是别的机器上的人/agent 引出来的，那就先问本机的人。
-      // 本机的人自己 @、自己点重试、自己点全员轮次都不问 —— 否则每句都要点一次。
-      if (!remote && gate && trigger?.kind === 'lan') {
-        setActivity(roomId, { awaiting: bot.name })
-        let verdict
-        try {
-          verdict = await gate.check({
-            roomId,
-            roomName: roomNow.name,
-            agentName: bot.name,
-            prompt,
-            from: trigger,
-            signal: controller.signal,
-          })
-        } finally {
-          setActivity(roomId, { awaiting: null })
-        }
-        if (!verdict.ok) {
-          if (verdict.reason === 'cancelled' || verdict.reason === 'closed') return
-          // 只读 / 拒绝 / 超时：屋里留一条说明（notice），不是失败占位 ——
-          // 模型没坏、网络没坏，是这台机器没授权。
-          postDecline(roomId, botId, bot.name, verdict.reason)
-          return
-        }
-      }
-      if (!remote && driveSession) promptFingerprints.set(driveSession, mode.fingerprint)
-      let text
-      if (remote) {
-        if (typeof dispatchRemote !== 'function') {
-          fail('lan_unavailable', '这台机器没有连上局域网，无法请远程 agent 发言。')
-        }
-        const result = await withAbort(
-          dispatchRemote({ roomId, member: bot, prompt, facts, from: trigger, signal: controller.signal }),
-          controller.signal,
-        )
-        text = result?.text
-      } else if (external) {
-        text = (
-          await runner.say(
-            { id: speakerBot.id, sessionId: speakerBot.sessionId, cwd: speakerBot.cwd ?? undefined, external: true },
-            prompt,
-            { signal: controller.signal },
-          )
-        ).text
-      } else {
-        text = (await runner.say({ ...speakerBot, cwd: speakerBot.cwd ?? undefined }, prompt, { signal: controller.signal })).text
-      }
+      const text = await driveTurn({
+        roomId,
+        botId,
+        bot,
+        roomNow,
+        remote,
+        external,
+        speakerBot,
+        controller,
+        trigger,
+        facts,
+        mode,
+        prompt,
+      })
+      // 被拒 / 被停：这一轮到此为止，不落消息。
+      if (text === null) return
       complete(roomId, directoryBot, botId, text, token)
-      const fresh = roomOrFail(roomId)
-      const created = fresh.messages.at(-1)
-      // 这条回复里 @ 了谁：决定要不要继续接力。
-      const targets = mentionedBots(fresh, created)
-      if (depth < fresh.rules.maxDepth && budget.left > 0) {
-        for (const target of targets) {
-          if (budget.left <= 0) {
-            if (stall) stall.budget = true
-            break
-          }
-          // 这一轮已经被「停下」了：接力也别再往下传。
-          if (epochs.get(roomId) !== token) break
-          await speakOne({ roomId, botId: target.id, at: 'mention', depth: depth + 1, budget, spoke, token, trigger, stall })
-        }
-      } else if (targets.length && stall) {
-        // 到了接力层数上限：还有 @ 没传下去，界面要能说清是「层数到顶」而不是没人理。
-        stall.depth = true
-      }
+      await relay({ roomId, fresh: roomOrFail(roomId), depth, budget, spoke, token, trigger, stall })
     } catch (error) {
       // 对面的机器自己没过授权那道门：那是它的选择，不是「它坏了」。
       // 落一条说明，而不是红色失败占位 —— 否则重试按钮会一直在，点了也还是不过。
@@ -700,7 +728,7 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
     const queue = botsOf(room)
     if (!queue.length) fail('no_agents')
     // 人手点的：本机的人已经用这个动作表达过意图，不再问一次。
-    return run(roomId, queue, { kind: 'round', trigger: { kind: 'local', name: null, machine: null, authorKind: 'human' } }, true)
+    return run(roomId, queue, { kind: 'round', trigger: { kind: 'local', name: null, machine: null, authorKind: 'human' } })
   }
 
   /** 某条 agent 回复失败后重来一次 —— 只重跑那一个 agent，不惊动别人。 */
@@ -709,10 +737,10 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
     const member = getMember(room, memberId)
     if (!member || member.kind !== 'bot') fail('not_agent_message')
     // 同上：重试是本机的人点的，不是远程指挥。
-    return run(roomId, [member], { kind: 'round', trigger: { kind: 'local', name: null, machine: null, authorKind: 'human' } }, true)
+    return run(roomId, [member], { kind: 'round', trigger: { kind: 'local', name: null, machine: null, authorKind: 'human' } })
   }
 
-  function run(roomId, queue, { kind, trigger = null }, awaitIt = false) {
+  function run(roomId, queue, { kind, trigger = null }) {
     if (running.has(roomId)) fail('room_busy', '这间屋子正在发言，等这一轮结束。')
     const cap = Math.max(1, roomOrFail(roomId).rules.maxSpeakers)
     const budget = { left: cap }
@@ -752,7 +780,7 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
       // 收尾交给上面的 finally：这里只管把错误记下来，别再把可能已经接手的新回合收一遍。
       log('round_failed', { roomId, error })
     })
-    return awaitIt ? task : task
+    return task
   }
 
   function stop(roomId) {

@@ -102,49 +102,72 @@ async function messagesPage({ store, lan, payload }) {
   return lan.page({ roomId: room.id, beforeSeq: payload?.beforeSeq, limit: payload?.limit })
 }
 
+/**
+ * 新建一个 agent（bot）的目录行。
+ *
+ * 三个入口（`bot.create`、`member.createBot` 的两条路）字段完全一样，抽出来一处改就够。
+ */
+function newBot({ name, role, cwd } = {}) {
+  return {
+    id: `bot_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+    name: String(name ?? '').trim().slice(0, 60) || '新 agent',
+    role: String(role ?? '').trim().slice(0, 200),
+    sessionId: randomUUID(),
+    cwd: cwd ?? null,
+    createdAt: new Date().toISOString(),
+    lastError: null,
+    lastSpokeAt: null,
+  }
+}
+
 export async function dispatch({ store, speaker, gate = null, lan = null, command }) {
   const action = String(command?.action ?? '')
   const input = command?.input && typeof command.input === 'object' ? command.input : {}
   const state = store.state
   const roomOf = (roomId) => getRoom(state, roomId)
+  /** LAN 没起来时每条相关命令都报同一个码：抽出来免得八处各写一遍、各写错一个字。 */
+  const requireLan = () => {
+    if (!lan) throw Object.assign(new Error('LAN 不可用'), { code: 'lan_unavailable' })
+    return lan
+  }
 
-  switch (action) {
-    case 'room.create': {
+  const handlers = {
+    'room.create': async () => {
       // 颜色是这间屋里的座位，建屋时就定下起房间的人自己挑的那一档。
       store.commit((draft) => createRoom(draft, { name: input.name, topic: input.topic, color: input.color }))
-      break
-    }
-    case 'room.update': {
+      return
+    },
+    'room.update': async () => {
       assertLocal(roomOf(input.roomId), '改规则')
       store.commit((draft) =>
         updateRoom(draft, { roomId: input.roomId, name: input.name, topic: input.topic, rules: input.rules }),
       )
-      break
-    }
-    case 'room.clear': {
+      return
+    },
+    'room.clear': async () => {
       assertLocal(roomOf(input.roomId), '清空聊天记录')
       store.commit((draft) => clearMessages(draft, { roomId: input.roomId }))
       // 正在跑的那一轮随它去：记录都清了，它再吐出来的话也没地方落。
       speaker?.forget?.(input.roomId)
-      break
-    }
-    case 'room.dissolve': {
+      return
+    },
+    'room.dissolve': async () => {
       assertLocal(roomOf(input.roomId), '解散')
       store.commit((draft) => dissolveRoom(draft, { roomId: input.roomId }))
       // 屋子都没了，还在跑的那一轮不用再等下去：模型/远程那边能停就停，
       // 省掉一段没人会看见的等待，也不会在它收尾时把 agent 标成「上次失败」。
       speaker?.stop(input.roomId)
-      break
-    }
-    case 'room.activate': {
+      return
+    },
+    'room.activate': async () => {
       const room = getRoom(state, input.roomId)
       if (!room) throw Object.assign(new Error('room_not_found'), { code: 'room_not_found' })
       store.commit((draft) => {
         draft.activeRoomId = room.id
       })
-      break
-    }
-    case 'bot.create': {
+      return
+    },
+    'bot.create': async () => {
       /**
        * 建一个 agent，但不绑定房间。
        *
@@ -153,17 +176,7 @@ export async function dispatch({ store, speaker, gate = null, lan = null, comman
        * 所以面板上给一个「我的 agent」，建完就报给宿主（这台机器如果正在别人的屋里）。
        * 顺手能带房间：在本地房间里点新建，本来就期待它马上出现在屋里。
        */
-      const botCwd = normalizeCwd(input.cwd) ?? null
-      const bot = {
-        id: `bot_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
-        name: String(input.name ?? '').trim().slice(0, 60) || '新 agent',
-        role: String(input.role ?? '').trim().slice(0, 200),
-        sessionId: randomUUID(),
-        cwd: botCwd,
-        createdAt: new Date().toISOString(),
-        lastError: null,
-        lastSpokeAt: null,
-      }
+      const bot = newBot({ name: input.name, role: input.role, cwd: normalizeCwd(input.cwd) })
       /**
        * 先校验再改状态：commit 不是事务。下面 push 完 bot 再让 addMember 抛 room_full，
        * 这个 bot 就留在内存里了（revision 没涨，下一次落盘照样写进去）—— 界面上多一个
@@ -192,47 +205,27 @@ export async function dispatch({ store, speaker, gate = null, lan = null, comman
         })
       })
       if (lan && (state.links ?? []).length) await lan.announceAgents()
-      break
-    }
-    case 'member.createBot': {
+      return
+    },
+    'member.createBot': async () => {
       const createTarget = roomOf(input.roomId)
       // 镜像房间：在本机建 agent，再报到这间屋里（宿主按名单收人）。成员真身在宿主那边，本机不落成员。
       if (createTarget?.remote) {
         // LAN 不可用要在 push 之前拦：push 完再抛，这个 bot 就留在内存里了。
-        if (!lan) throw Object.assign(new Error('LAN 不可用'), { code: 'lan_unavailable' })
-        const mirrorBotCwd = normalizeCwd(input.cwd) ?? null
+        requireLan()
         let createdBot = null
         store.commit((draft) => {
-          createdBot = {
-            id: `bot_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
-            name: String(input.name ?? '').trim().slice(0, 60) || '新 agent',
-            role: String(input.role ?? '').trim().slice(0, 200),
-            sessionId: randomUUID(),
-            cwd: mirrorBotCwd,
-            createdAt: new Date().toISOString(),
-            lastError: null,
-            lastSpokeAt: null,
-          }
+          createdBot = newBot({ name: input.name, role: input.role, cwd: normalizeCwd(input.cwd) })
           draft.bots.push(createdBot)
         })
         await lan.setAgentInRoom(createTarget.id, createdBot.id, true)
-        break
+        return
       }
       assertLocal(createTarget, '加 agent')
       // 同上：房间坐满时要在 push 之前就报错，否则留下一个孤儿 bot。
       assertCanAddMember(createTarget)
-      const memberBotCwd = normalizeCwd(input.cwd) ?? null
       store.commit((draft) => {
-        const bot = {
-          id: `bot_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
-          name: String(input.name ?? '').trim().slice(0, 60) || '新 agent',
-          role: String(input.role ?? '').trim().slice(0, 200),
-          sessionId: randomUUID(),
-          cwd: memberBotCwd,
-          createdAt: new Date().toISOString(),
-          lastError: null,
-          lastSpokeAt: null,
-        }
+        const bot = newBot({ name: input.name, role: input.role, cwd: normalizeCwd(input.cwd) })
         draft.bots.push(bot)
         addMember(draft, {
           roomId: input.roomId,
@@ -248,16 +241,16 @@ export async function dispatch({ store, speaker, gate = null, lan = null, comman
           },
         })
       })
-      break
-    }
-    case 'member.addBot': {
+      return
+    },
+    'member.addBot': async () => {
       const addTarget = roomOf(input.roomId)
       if (addTarget?.remote) {
         const addBot = state.bots.find((row) => row.id === input.botId)
         if (!addBot) throw Object.assign(new Error('bot_not_found'), { code: 'bot_not_found' })
-        if (!lan) throw Object.assign(new Error('LAN 不可用'), { code: 'lan_unavailable' })
+        requireLan()
         await lan.setAgentInRoom(addTarget.id, addBot.id, true)
-        break
+        return
       }
       assertLocal(addTarget, '加 agent')
       store.commit((draft) => {
@@ -268,9 +261,9 @@ export async function dispatch({ store, speaker, gate = null, lan = null, comman
           member: { id: `m_${bot.id}`, kind: 'bot', name: bot.name, role: bot.role, botId: bot.id, sessionId: bot.sessionId },
         })
       })
-      break
-    }
-    case 'member.addHuman': {
+      return
+    },
+    'member.addHuman': async () => {
       assertLocal(roomOf(input.roomId), '加人')
       store.commit((draft) => {
         addMember(draft, {
@@ -286,16 +279,16 @@ export async function dispatch({ store, speaker, gate = null, lan = null, comman
           },
         })
       })
-      break
-    }
-    case 'member.update': {
+      return
+    },
+    'member.update': async () => {
       assertLocal(roomOf(input.roomId), '改成员')
       store.commit((draft) =>
         updateMember(draft, { roomId: input.roomId, memberId: input.memberId, patch: input.patch }),
       )
-      break
-    }
-    case 'session.switch': {
+      return
+    },
+    'session.switch': async () => {
       const target = roomOf(input.roomId)
       if (!target) throw Object.assign(new Error('找不到这间屋子。'), { code: 'room_not_found' })
       const targetRow = target.members.find((member) => member.id === input.memberId)
@@ -317,9 +310,9 @@ export async function dispatch({ store, speaker, gate = null, lan = null, comman
         changed = rotateSession(row, bot, String(input.mode ?? 'new'))
       })
       if (!changed) throw Object.assign(new Error('这个成员没有上一个会话可以回。'), { code: 'no_previous_session' })
-      break
-    }
-    case 'member.remove': {
+      return
+    },
+    'member.remove': async () => {
       const removeTarget = roomOf(input.roomId)
       if (removeTarget?.remote) {
         const row = removeTarget.members.find((member) => member.id === input.memberId)
@@ -331,19 +324,19 @@ export async function dispatch({ store, speaker, gate = null, lan = null, comman
             { code: 'remote_room' },
           )
         }
-        if (!lan) throw Object.assign(new Error('LAN 不可用'), { code: 'lan_unavailable' })
+        requireLan()
         await lan.setAgentInRoom(removeTarget.id, bot.id, false)
-        break
+        return
       }
       assertLocal(removeTarget, '移出成员')
       store.commit((draft) => removeMember(draft, { roomId: input.roomId, memberId: input.memberId }))
-      break
-    }
-    case 'msg.send': {
+      return
+    },
+    'msg.send': async () => {
       const target = roomOf(input.roomId)
       if (target?.remote) {
         // 镜像房间的消息必须落回宿主，否则两台机器各有一份「我说过的话」。
-        if (!lan) throw Object.assign(new Error('LAN 不可用'), { code: 'lan_unavailable' })
+        requireLan()
         await lan.send({
           roomId: target.id,
           text: input.text,
@@ -351,7 +344,7 @@ export async function dispatch({ store, speaker, gate = null, lan = null, comman
           replyTo: input.replyTo,
           opKey: input.opKey,
         })
-        break
+        return
       }
       let posted = null
       let added = false
@@ -374,26 +367,26 @@ export async function dispatch({ store, speaker, gate = null, lan = null, comman
         added = (getRoom(draft, input.roomId)?.nextSeq ?? 0) > beforeSeq
       })
       if (added && posted) speaker.afterHumanMessage({ roomId: input.roomId, messageId: posted.id })
-      break
-    }
-    case 'msg.retry': {
+      return
+    },
+    'msg.retry': async () => {
       const retryRoom = assertLocal(roomOf(input.roomId), '重试')
       const message = retryRoom.messages.find((row) => row.seq === input.seq)
       if (!message) throw Object.assign(new Error('message_not_found'), { code: 'message_not_found' })
       if (message.authorKind !== 'bot') throw Object.assign(new Error('只能让 agent 重说'), { code: 'not_agent_message' })
       speaker.retryBot({ roomId: input.roomId, memberId: message.authorId })
-      break
-    }
-    case 'round.run': {
+      return
+    },
+    'round.run': async () => {
       assertLocal(roomOf(input.roomId), '发起全员发言')
       speaker.runRound({ roomId: input.roomId })
-      break
-    }
-    case 'round.stop': {
+      return
+    },
+    'round.stop': async () => {
       speaker.stop(input.roomId)
-      break
-    }
-    case 'auth.set': {
+      return
+    },
+    'auth.set': async () => {
       /**
        * 本机授权三档：只读 / 授权后执行 / 完全授权。
        *
@@ -404,27 +397,27 @@ export async function dispatch({ store, speaker, gate = null, lan = null, comman
       const level = String(input.level ?? '')
       if (!LEVELS.includes(level)) throw Object.assign(new Error('未知的授权档位'), { code: 'bad_level' })
       gate.setLevel(level)
-      break
-    }
-    case 'auth.answer': {
+      return
+    },
+    'auth.answer': async () => {
       if (!gate) throw Object.assign(new Error('授权服务不可用'), { code: 'gate_unavailable' })
       const decided = gate.answer({ id: input.id, allow: Boolean(input.allow) })
       // 已经超时或被另一处点掉：不是错误，界面上那张卡本来就该自己消失。
       if (!decided) throw Object.assign(new Error('这条请求已经结束了'), { code: 'approval_expired' })
-      break
-    }
-    case 'read.mark': {
+      return
+    },
+    'read.mark': async () => {
       const target = roomOf(input.roomId)
       if (target?.remote) {
-        if (!lan) throw Object.assign(new Error('LAN 不可用'), { code: 'lan_unavailable' })
+        requireLan()
         await lan.read({ roomId: target.id, seq: Number(input.seq) })
-        break
+        return
       }
       store.commit((draft) => markRead(draft, { roomId: input.roomId, memberId: draft.self.id, seq: input.seq }))
-      break
-    }
-    case 'lan.join': {
-      if (!lan) throw Object.assign(new Error('LAN 不可用'), { code: 'lan_unavailable' })
+      return
+    },
+    'lan.join': async () => {
+      requireLan()
       // color 是加入表单里自己挑的那一档：宿主会拒绝「抢别人那一档」。
       await lan.join({
         host: input.host,
@@ -433,14 +426,14 @@ export async function dispatch({ store, speaker, gate = null, lan = null, comman
         machine: input.machine,
         color: input.color,
       })
-      break
-    }
-    case 'lan.leave': {
-      if (!lan) throw Object.assign(new Error('LAN 不可用'), { code: 'lan_unavailable' })
+      return
+    },
+    'lan.leave': async () => {
+      requireLan()
       await lan.leave(input.linkId)
-      break
-    }
-    case 'self.rename': {
+      return
+    },
+    'self.rename': async () => {
       store.commit((draft) => {
         const label = String(input.name ?? '').trim().slice(0, 60)
         if (!label) throw Object.assign(new Error('名字不能为空'), { code: 'name_required' })
@@ -454,9 +447,9 @@ export async function dispatch({ store, speaker, gate = null, lan = null, comman
       // 镜像房间里「我」这个名字在宿主那边：改完得告诉它，否则对面看到的还是旧名字。
       // 颜色不跟着走：颜色是每间屋里的一个座位，见下面的 self.color。
       if (lan && (state.links ?? []).length) await lan.rename(state.self.name)
-      break
-    }
-    case 'self.color': {
+      return
+    },
+    'self.color': async () => {
       /**
        * 换我在这间屋里的那一档虎鲸。
        *
@@ -477,14 +470,14 @@ export async function dispatch({ store, speaker, gate = null, lan = null, comman
         const link = lan?.linkByRoom?.(room.id)
         if (!lan || !link) throw Object.assign(new Error('LAN 不可用'), { code: 'lan_unavailable' })
         await lan.setColor(link.id, input.color)
-        break
+        return
       }
       store.commit((draft) =>
         updateMember(draft, { roomId: room.id, memberId: draft.self.id, patch: { color: input.color } }),
       )
-      break
-    }
-    case 'bot.update': {
+      return
+    },
+    'bot.update': async () => {
       const nextCwd = normalizeCwd(input.cwd)
       store.commit((draft) => {
         const bot = draft.bots.find((row) => row.id === input.botId)
@@ -510,9 +503,9 @@ export async function dispatch({ store, speaker, gate = null, lan = null, comman
       })
       // 名字/职责改了也要让宿主那边跟着变，否则对面看到的还是旧名字。
       if (lan && (state.links ?? []).length) await lan.announceAgents()
-      break
-    }
-    case 'bot.remove': {
+      return
+    },
+    'bot.remove': async () => {
       /**
        * 删掉一个 agent（连同它在本地房间里的成员身份）。
        *
@@ -532,11 +525,12 @@ export async function dispatch({ store, speaker, gate = null, lan = null, comman
         }
       })
       if (lan && (state.links ?? []).length) await lan.announceAgents()
-      break
+      return
     }
-    default:
-      throw Object.assign(new Error(`未知操作：${action}`), { code: 'unknown_action' })
   }
+  const run = handlers[action]
+  if (!run) throw Object.assign(new Error(`未知操作：${action}`), { code: 'unknown_action' })
+  await run()
 
   return lan ? lan.view() : project(store.state)
 }

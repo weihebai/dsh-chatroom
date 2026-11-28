@@ -36,7 +36,11 @@ function collect(source, pattern) {
 }
 
 test('协议面：界面调的每个 action，宿主都有分支', () => {
-  const hostActions = collect(host, /case '([a-z]+(?:\.[a-zA-Z]+)+)'/g)
+  // 宿主这边的分发是一张 action → handler 的映射表（早先是 switch）：两种写法都认。
+  const hostActions = new Set([
+    ...collect(host, /case '([a-z]+(?:\.[a-zA-Z]+)+)'/g),
+    ...collect(host, /^\s*'([a-z]+(?:\.[a-zA-Z]+)+)': async \(\) =>/gm),
+  ])
   const clientNames = collect(client, /['`]([a-z][a-zA-Z0-9]*\.[a-zA-Z][a-zA-Z0-9]*)['`]/g)
 
   assert.ok(hostActions.size >= 15, `宿主分支只读到 ${hostActions.size} 个，正则大概被改坏了`)

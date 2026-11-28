@@ -699,5 +699,18 @@ E4 是改动面最大的一步，放在最后做。做之前确认 C、D 节已�
 测试：`test/escalate.test.mjs` +4 条（第二轮无成员表；成员变化后重新发；600 字原文不截断；
 无主题时没有目标句、有主题时出现）。全套 213 条通过。
 
+### E1（已完成）
+
+- `plugin.js`：
+  - `dispatch` 的 420 行 `switch` 改成 **action → handler 映射表**（25 个）；
+    未知 action 仍然报 `unknown_action`，返回值仍然是 `lan ? lan.view() : project(store.state)`。
+  - 抽出 `newBot({ name, role, cwd })`：`bot.create` 与 `member.createBot` 的两条路三处字段一模一样。
+  - 抽出 `requireLan()`：原来八处 `if (!lan) throw ...lan_unavailable`。
+- `speak.js`：`speakOne` 拆成 `driveTurn`（授权 → 派发/本机执行 → 拿文本）与
+  `relay`（回复里 @ 了谁就接着传），`speakOne` 只剩“准备 → 驱动 → 落库 → 接力——异常/收尾”。
+  死代码 `awaitIt ? task : task` 删掉，`awaitIt` 参数一并去掉（两个分支本来就是同一个值）。
+- 测试：`npm test` 213 条全绿。行为、错误码、返回结构都没动。
+- **diff 多了一个文件**：`test/protocol.test.mjs`。它原来用 `/case 'x.y'/` 抓宿主分支，
+  改成映射表后必须同时认 `'x.y': async () =>`。那是“测试钉住了实现形状”，不是行为变了。
 - 待决：LAN 宿主是否改为「有房间需要分享时才监听 0.0.0.0」，或增加一个开关（来自 A4）。
 - 待决：本机投影是否改为只带当前房间的完整消息（来自 D2，涉及客户端契约）。
