@@ -603,5 +603,37 @@ E4 是改动面最大的一步，放在最后做。做之前确认 C、D 节已�
 - 数字框输入 12 只发一次请求、清空后失焦回到合法值；
 - 打字时 MessageRow 不重渲染（D1 也会用到这条）。
 
+### D1（已完成）
+
+- **草稿进 Composer 本地 state**：打字只 `setDraftText`，不写 store（store 一变，面板里所有
+  订阅者都重渲染）。草稿仍按房间存：切房间 / 卸载时 `onDraft` 写回 store；外部改动
+  （切房、发送失败把原文放回、发送后清空）通过一个看 `props.draft` 的 effect 同步进来 ——
+  自己打字时不写 store，所以这个 effect 不会跟输入打架。`onSend(text)` 改成直接把文字带出去，
+  面板/浮窗的 `send` 不再回头读 `store.draftOf`。
+- **浮窗拖动坐标进本地 state**：拖动中 `setDragPos`，松手才 `store.set({floatPos})` +
+  落盘。以前每个 pointermove 都写 store，一次拖动能让面板重渲染几十遍。
+- **消息行 memo**：`MessageRowMemo = React.memo(MessageRow)`，面板/浮窗五处都换用它；
+  `retry` 改 `React.useCallback`（否则每次渲染换新函数，memo 白做）。
+- **时间线 useMemo**：`mergeOlder` 要排序，只在 `[room, olderItems]` 变时算；没有翻页时
+  用模块级 `EMPTY_LIST` 保持同一个引用。
+- **提及正则缓存**：`mentionPatternFor(names)` 按名单复用 RegExp（以前每行每段都 new 一个），
+  复用前 `lastIndex = 0`。
+- **外壳组件只订阅自己需要的标量**：新增 `useStoreSlice(store, select)`，`NavEntry` /
+  `SessionToggle` 只订阅未读总数（`SessionToggle` 另订阅 `floatOpen`）；`ToastHost` 只订阅
+  notice id；`ApprovalHost` 只订阅授权卡 id 列表。屋里来消息不再惊动它们。
+
+测试：`test/client-state.test.mjs` +1 条源码结构锁（草稿在本地、`onDraft(value)` 不再出现、
+`MessageRowMemo`、`retry` 用 useCallback、`dragPos`）。**渲染次数本身没有自动用例** ——
+需要你在浏览器里用 React DevTools Profiler 验一遍：
+
+1. 打开聊天室面板，进一间有 200 条以上消息的屋子；
+2. Profiler 里点录制，在输入框打 10 个字，停止；
+3. 看提交列表里 `MessageRow` / `MessageRowMemo` 的渲染次数应为 **0**（Composer 自己会渲染）；
+4. 再把浮窗拖一下：面板里的消息行同样应当是 0 次。
+
+**顺带改的一条**：`npm test` 加上 `--test-concurrency=1`。并行跑（node 默认按 CPU 数并行）
+时这套用例会偶发卡死 —— 多个文件同时真监听端口、互相等；串行 76 秒跑完 208 条，稳定。
+这不是 D1 引入的（C2 提交时也撞到过一次），但留在那里会让人以为「测试挂了」。
+
 - 待决：LAN 宿主是否改为「有房间需要分享时才监听 0.0.0.0」，或增加一个开关（来自 A4）。
 - 待决：本机投影是否改为只带当前房间的完整消息（来自 D2，涉及客户端契约）。

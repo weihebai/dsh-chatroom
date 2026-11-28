@@ -22,6 +22,8 @@ const reactStub = {
   useState: (initial) => [typeof initial === 'function' ? initial() : initial, () => {}],
   useEffect: () => {},
   useRef: () => ({ current: null }),
+  // memo 原样返回组件：这些桩验的是「注册了什么/状态怎么走」，不是渲染细节。
+  memo: (component) => component,
 }
 
 function makeDocument() {

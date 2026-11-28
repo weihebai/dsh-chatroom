@@ -19,6 +19,8 @@ const reactStub = {
   useState: (initial) => [typeof initial === 'function' ? initial() : initial, () => {}],
   useEffect: () => {},
   useRef: () => ({ current: null }),
+  // memo 原样返回组件：这些桩验的是「注册了什么/状态怎么走」，不是渲染细节。
+  memo: (component) => component,
 }
 
 function makeDocument() {
@@ -166,4 +168,16 @@ test('断线要看得出来：长轮询失败挂提示、连上就撤掉，卸�
 test('首屏失败给重试按钮，而不是只留一行红字', () => {
   assert.match(source, /retryConnect:/, '要有「重试」这个词条')
   assert.match(source, /store\.refresh\(\)\.catch\(\(\) => \{\}\)/, '重试按钮要能再拉一次快照')
+})
+
+test('打字不惊动整条消息流：草稿留在本地、消息行 memo、回调稳定', () => {
+  // 草稿以前每敲一个字就写进 store：store 一变，整条消息流（200 行）全部重渲染。
+  assert.match(source, /var \[draftText, setDraftText\] = React\.useState\(props\.draft\)/, '草稿要放在 Composer 本地')
+  assert.match(source, /setDraftText\(value\)/, '输入时只改本地')
+  assert.doesNotMatch(source, /onDraft\(value\)/, '输入框的 onChange 不该再写回 store')
+  // 消息行要 memo，且传给它的回调必须稳定，否则 memo 形同虚设。
+  assert.match(source, /var MessageRowMemo = React\.memo\(MessageRow\)/, '消息行要 memo')
+  assert.match(source, /var retry = React\.useCallback\(/, 'retry 要 useCallback')
+  // 拖动浮窗时只有浮窗自己在动，不该每次都写 store。
+  assert.match(source, /var \[dragPos, setDragPos\] = React\.useState\(null\)/, '拖动坐标放本地 state')
 })
