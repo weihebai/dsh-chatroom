@@ -613,7 +613,7 @@ export function apply(ctx) {
   return ctx.effect(async () => {
     const profile = ctx.profileContext ?? ctx.get?.('profileContext')
     const dir = join(profile.dir, 'dsh-chatroom')
-    const store = await Store.open(dir)
+    const store = await Store.open(dir, { log })
     const runner = createBotRunner(ctx, { log })
     // store.notify()：待授权队列只在内存里，界面靠 revision 变化被叫醒（见 state.js）。
     const gate = createGate({ store, notify: () => store.notify(), log })

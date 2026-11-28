@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, open, readFile, readdir, rename, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Store } from '../src/host/state.js'
@@ -137,4 +137,99 @@ test('连续多次改动只留最后一份完整状态，重开读到的就是�
   assert.equal(again.state.rooms.length, 1)
   assert.equal(again.state.rooms[0].name, '连改五次 · 4')
   await again.close()
+})
+
+/**
+ * 落盘失败要自己扛住。
+ *
+ * 这一组是唯一动到桩的地方：其余用例一律真文件真 rename（见文件头），但要复现
+ * 「Windows 上 rename 撞到杀毒/索引器」只能让 rename 先失败几次。桩只换掉
+ * rename/open 的包装，其余仍然是真文件系统。
+ *
+ * 两条不变量：
+ *   1. 瞬时错误要退避重试，最后真的写进去；
+ *   2. **任何情况都不能把拒绝抛出去** —— 定时器那条路是 `void this.#save()`，
+ *      一次 EPERM 就会变成未处理的拒绝，而 Node 把它当未捕获异常直接杀进程。
+ */
+function flakyFs({ failures }) {
+  let left = failures
+  let syncs = 0
+  const wrapped = {
+    mkdir,
+    readFile,
+    rename: async (from, to) => {
+      if (left > 0) {
+        left -= 1
+        throw Object.assign(new Error('文件被占用'), { code: 'EPERM' })
+      }
+      return rename(from, to)
+    },
+    open: async (...args) => {
+      const handle = await open(...args)
+      return {
+        writeFile: (...rest) => handle.writeFile(...rest),
+        sync: async () => {
+          syncs += 1
+          await handle.sync()
+        },
+        close: () => handle.close(),
+      }
+    },
+  }
+  return { fs: wrapped, syncs: () => syncs }
+}
+
+const collectRejections = () => {
+  const seen = []
+  const handler = (error) => seen.push(error)
+  process.on('unhandledRejection', handler)
+  return { seen, stop: () => process.off('unhandledRejection', handler) }
+}
+
+test('rename 被占用（EPERM）会退避重试：最终写成功、先 fsync、不产生未处理拒绝', async () => {
+  const dir = await tempDir()
+  const { fs, syncs } = flakyFs({ failures: 2 })
+  const rejections = collectRejections()
+  const store = await Store.open(dir, { fs, retryMs: [5, 5, 5] })
+  try {
+    store.commit((draft) => {
+      createRoom(draft, { name: '被占用也要写进去' })
+    })
+    await store.flush()
+    // 给可能漏出来的拒绝一个机会：它们排在微任务/定时器之后
+    await new Promise((resolve) => setTimeout(resolve, 60))
+  } finally {
+    rejections.stop()
+    await store.close()
+  }
+
+  assert.deepEqual(rejections.seen, [], '重试成功这条路不该有任何未处理拒绝')
+  assert.ok(syncs() >= 1, 'rename 之前要先 fsync，别让断电留下空文件')
+
+  const raw = await readFile(join(dir, 'state.json'), 'utf8')
+  assert.match(raw, /被占用也要写进去/)
+  // 缩进对谁都没用：写进去的就是一份紧凑 JSON。
+  assert.equal(raw, JSON.stringify(JSON.parse(raw)), '落盘不该带缩进')
+})
+
+test('一直写不进去也不炸进程：重试到上限后只记日志、flush 正常返回', async () => {
+  const dir = await tempDir()
+  const { fs } = flakyFs({ failures: 99 })
+  const logs = []
+  const rejections = collectRejections()
+  const store = await Store.open(dir, { fs, retryMs: [5, 5, 5], log: (kind) => logs.push(kind) })
+  try {
+    store.commit((draft) => {
+      createRoom(draft, { name: '永远写不进去' })
+    })
+    await store.flush()
+    await new Promise((resolve) => setTimeout(resolve, 60))
+  } finally {
+    rejections.stop()
+  }
+
+  assert.deepEqual(rejections.seen, [], '失败退到上限也不能抛未处理拒绝')
+  assert.ok(logs.includes('state_save_retry'), '重试要留下日志')
+  assert.ok(logs.includes('state_save_failed'), '最终失败要留下一条明确的日志')
+  await store.close()
 })

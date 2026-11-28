@@ -412,5 +412,20 @@ E4 是改动面最大的一步，放在最后做。做之前确认 C、D 节已�
   `test/lan-agents.test.mjs` 里「加入方重发同一 opKey：屋里只落一条、只驱动一轮」。
 - `ARCHITECTURE.md` §3 补了一条：判「是不是新加的一条」只看 `nextSeq`。
 
+### B2（已完成）
+
+- `#save` 现在：`open(tmp)` → 写 → `sync()` → `close()` → `rename`。fsync 不能省：不落盘就
+  rename 的话，断电可能留下「文件在、内容是空的」，那比「文件不存在」难查得多。
+- 重试：只对瞬时错误（`EPERM`/`EBUSY`/`EACCES`/`EMFILE`/`ENFILE`/`EAGAIN`）按 200ms/1s/3s
+  退避三次，其余错误直接记日志收手。**错误一律吞在 `#save` 内部**：定时器那条路是
+  `void this.#save()`，一次 EPERM 就会变成未处理拒绝，而 Node 把它当未捕获异常杀进程。
+- `JSON.stringify` 去掉缩进（这份文件只给 `JSON.parse` 读）。
+- `close()` 里那句 `for (const listener of this.#listeners) void listener` 是空操作，删掉。
+- 为可测性给 `Store` 加了可选注入：`Store.open(dir, { fs, retryMs, log })`，默认仍是真
+  `node:fs/promises`，`test/state.test.mjs` 其余用例全部照旧走真文件真 rename。
+- 新增两条测试：rename 前两次 EPERM → 最终写成功、至少 fsync 一次、无未处理拒绝；
+  一直失败 → 只记 `state_save_retry`/`state_save_failed`、`flush()` 正常返回、不炸进程。
+  已确认两条在旧实现上失败。
+
 - 待决：LAN 宿主是否改为「有房间需要分享时才监听 0.0.0.0」，或增加一个开关（来自 A4）。
 - 待决：本机投影是否改为只带当前房间的完整消息（来自 D2，涉及客户端契约）。

@@ -1,5 +1,5 @@
 import { randomInt, randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { mkdir, open, readFile, rename } from 'node:fs/promises'
 import { join } from 'node:path'
 import { freeWhale, isWhaleColor } from './palette.js'
 
@@ -80,35 +80,50 @@ export function validateState(value) {
   return value
 }
 
+/** 落盘失败的重试节奏。Windows 上 rename 撞上杀毒/索引器是常见的**瞬时**错误。 */
+const SAVE_RETRY_MS = [200, 1000, 3000]
+
+/** 哪些错误值得重试：文件被占用（EPERM/EBUSY/EACCES）、句柄用光（EMFILE/ENFILE/EAGAIN）。 */
+const RETRYABLE_SAVE = new Set(['EPERM', 'EBUSY', 'EACCES', 'EMFILE', 'ENFILE', 'EAGAIN'])
+
+const nodeFs = { mkdir, open, readFile, rename }
+
 export class Store {
   #file
   #state
+  #fs
+  #retryMs
+  #log
   #listeners = new Set()
   #timer = null
   #saving = null
   #closed = false
 
-  constructor(file, state) {
+  constructor(file, state, { fs = nodeFs, retryMs = SAVE_RETRY_MS, log = () => {} } = {}) {
     this.#file = file
     this.#state = state
+    this.#fs = fs
+    this.#retryMs = retryMs
+    this.#log = log
   }
 
-  static async open(dir) {
+  static async open(dir, options = {}) {
+    const fs = options.fs ?? nodeFs
     const file = join(dir, 'state.json')
-    await mkdir(dir, { recursive: true })
+    await fs.mkdir(dir, { recursive: true })
     let state
     try {
-      const raw = await readFile(file, 'utf8')
+      const raw = await fs.readFile(file, 'utf8')
       state = validateState(JSON.parse(raw))
     } catch (error) {
       if (error && error.code === 'ENOENT') state = emptyState()
       else if (error instanceof SyntaxError) {
         // 坏文件不静默丢弃：改名留档，再从空状态起步，用户还能自己捞回来。
-        await rename(file, `${file}.broken-${Date.now()}`).catch(() => {})
+        await fs.rename(file, `${file}.broken-${Date.now()}`).catch(() => {})
         state = emptyState()
       } else throw error
     }
-    return new Store(file, state)
+    return new Store(file, state, options)
   }
 
   get state() {
@@ -180,13 +195,50 @@ export class Store {
   }
 
   #save() {
-    // 串行化写入：后一次一定读到前一次的结果。
-    const run = async () => {
-      const body = JSON.stringify(this.#state, null, 2)
+    /**
+     * 一次真正的写盘：开 tmp → 写 → fsync → 关 → rename。
+     *
+     * fsync 不能省：不落盘就 rename 的话，断电之后可能是「文件在、内容是空的」——
+     * 那比「文件不存在」难查得多（空文件会被当成坏 JSON 改名留档，用户以为数据没了）。
+     * 缩进也去掉：这份东西没人读，只有 JSON.parse 读；每多一个空格都是白写的字节。
+     */
+    const write = async () => {
+      const body = JSON.stringify(this.#state)
       const tmp = `${this.#file}.tmp`
-      await writeFile(tmp, body, 'utf8')
-      await rename(tmp, this.#file)
+      const handle = await this.#fs.open(tmp, 'w')
+      try {
+        await handle.writeFile(body, 'utf8')
+        await handle.sync()
+      } finally {
+        await handle.close()
+      }
+      await this.#fs.rename(tmp, this.#file)
     }
+    /**
+     * 失败要退避重试，而且**绝不能把拒绝抛出去**。
+     *
+     * 这条链有两个入口：`flush()`（有人 await）和 120ms 去抖的定时器（`void this.#save()`）。
+     * 定时器那条路没人接返回值 —— 一次 EPERM 就变成未处理的拒绝，而 Node 把它当未捕获
+     * 异常，进程直接退出。所以这里把错误吞在内部、只记日志，并给出最终失败这一次的日志。
+     */
+    const run = async () => {
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          await write()
+          return
+        } catch (error) {
+          const wait = this.#retryMs[attempt]
+          const retryable = RETRYABLE_SAVE.has(error?.code)
+          if (!retryable || wait === undefined) {
+            this.#log('state_save_failed', { attempt, error: String(error?.message ?? error) })
+            return
+          }
+          this.#log('state_save_retry', { attempt, wait, error: String(error?.message ?? error) })
+          await new Promise((resolve) => setTimeout(resolve, wait))
+        }
+      }
+    }
+    // 串行化写入：后一次一定读到前一次的结果。
     const next = (this.#saving ?? Promise.resolve()).then(run, run)
     this.#saving = next.catch(() => {})
     return next
@@ -194,7 +246,6 @@ export class Store {
 
   async close() {
     this.#closed = true
-    for (const listener of this.#listeners) void listener
     this.#listeners.clear()
     await this.flush()
     await this.#saving?.catch(() => {})
