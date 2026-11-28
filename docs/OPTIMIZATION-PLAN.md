@@ -438,5 +438,19 @@ E4 是改动面最大的一步，放在最后做。做之前确认 C、D 节已�
 - 新增两条测试：`test/escalate.test.mjs`「20 次 delta 只 notify、0 次 commit」、
   `test/state.test.mjs`「文件里没有 activity，重开为 null」。已确认两条在旧实现上失败。
 
+### B4（已完成）
+
+- `rooms.js` 抽出 `assertCanAddMember(room)`（`addMember` 内部也改用它），让调用方能在
+  **改状态之前**先问一句「这间屋还坐不坐得下」。
+- `plugin.js` 三处改成先校验再改：
+  - `member.createBot`（本地屋）：`assertCanAddMember(createTarget)` 提到 commit 之前；
+  - `member.createBot`（镜像屋）：`if (!lan) throw` 提到 `draft.bots.push` 之前；
+  - `bot.create`（带 `roomId` 且不是镜像屋）：同样先 `assertCanAddMember`。
+- 新增一条测试（`test/host.integration.test.mjs`）：把屋子加到 60 个成员，再调
+  `member.createBot` 与 `bot.create`，两条都失败且 `state.bots` 不多出东西。已确认在旧
+  `plugin.js` 上失败（报「实际多出 2 个」）。
+- 未做（记在这里）：`lan-host.js` 的 `reconcileAgents` 在循环里逐个 `addMember`，中途撞
+  `room_full` 会留下已加进去的那几个成员 —— 要修得给那段加回滚或先算够不够坐，属于另一件事。
+
 - 待决：LAN 宿主是否改为「有房间需要分享时才监听 0.0.0.0」，或增加一个开关（来自 A4）。
 - 待决：本机投影是否改为只带当前房间的完整消息（来自 D2，涉及客户端契约）。

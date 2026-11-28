@@ -889,3 +889,55 @@ test('房间存满 4000 条之后，人发言照样能派发 agent；同一 opKe
     await disposeSecond()
   }
 })
+
+/**
+ * 屋子坐满时加 agent 失败，不能留下「孤儿 bot」。
+ *
+ * commit 不是事务：旧代码先 `draft.bots.push(bot)`，再让 addMember 抛 room_full。
+ * revision 没涨，但内存里那个 bot 已经在了 —— 下一次任何落盘都会把它写进 state.json，
+ * 于是界面上永久多一个不属于任何房间、也删不掉的 agent。所以校验必须放在 push 之前。
+ */
+test('房间坐满时加 agent：命令失败，且 state.bots 不多出东西', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'chatroom-full-members-'))
+  const { ctx, routes } = fakeCtx(dir)
+  const dispose = await apply(ctx)
+  try {
+    const created = await call(routes, 'command', { action: 'room.create', input: { name: '坐满的屋' } })
+    assert.equal(created.ok, true, JSON.stringify(created.error))
+    const roomId = created.value.rooms[0].id
+    const botsBefore = created.value.bots.length
+
+    // 一间屋最多 60 个成员：房主已占 1 个，再补 59 个人就满了。
+    for (let index = 0; index < 59; index += 1) {
+      const added = await call(routes, 'command', {
+        action: 'member.addHuman',
+        input: { roomId, name: `客人 ${index + 1}` },
+      })
+      assert.equal(added.ok, true, JSON.stringify(added.error))
+    }
+    const full = await call(routes, 'snapshot', {})
+    assert.equal(full.value.rooms[0].members.length, 60, '前置条件：屋里的成员应当已经坐满')
+
+    // 这条路以前会先 push 一个 bot 再失败。
+    const rejected = await call(routes, 'command', {
+      action: 'member.createBot',
+      input: { roomId, name: '迟到的 agent' },
+    })
+    assert.equal(rejected.ok, false, '坐满之后加 agent 必须失败')
+    assert.equal(rejected.error.code, 'room_full')
+
+    // 另一条同样的路：bot.create 带 roomId。
+    const rejectedTwo = await call(routes, 'command', {
+      action: 'bot.create',
+      input: { roomId, name: '另一个迟到的 agent' },
+    })
+    assert.equal(rejectedTwo.ok, false)
+    assert.equal(rejectedTwo.error.code, 'room_full')
+
+    const after = await call(routes, 'snapshot', {})
+    assert.equal(after.value.bots.length, botsBefore, `失败之后不该留下孤儿 bot，实际多出 ${after.value.bots.length - botsBefore} 个`)
+    assert.equal(after.value.rooms[0].members.length, 60, '成员数也不该变')
+  } finally {
+    await dispose()
+  }
+})

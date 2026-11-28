@@ -4,6 +4,7 @@ import { isAbsolute, join } from 'node:path'
 import { Store } from './state.js'
 import {
   addMember,
+  assertCanAddMember,
   clearMessages,
   createRoom,
   dissolveRoom,
@@ -163,6 +164,13 @@ export async function dispatch({ store, speaker, gate = null, lan = null, comman
         lastError: null,
         lastSpokeAt: null,
       }
+      /**
+       * 先校验再改状态：commit 不是事务。下面 push 完 bot 再让 addMember 抛 room_full，
+       * 这个 bot 就留在内存里了（revision 没涨，下一次落盘照样写进去）—— 界面上多一个
+       * 不属于任何房间、也删不掉的幽灵 agent。
+       */
+      const botTarget = input.roomId ? getRoom(state, input.roomId) : null
+      if (botTarget && !botTarget.remote) assertCanAddMember(botTarget)
       store.commit((draft) => {
         draft.bots.push(bot)
         if (!input.roomId) return
@@ -190,6 +198,8 @@ export async function dispatch({ store, speaker, gate = null, lan = null, comman
       const createTarget = roomOf(input.roomId)
       // 镜像房间：在本机建 agent，再报到这间屋里（宿主按名单收人）。成员真身在宿主那边，本机不落成员。
       if (createTarget?.remote) {
+        // LAN 不可用要在 push 之前拦：push 完再抛，这个 bot 就留在内存里了。
+        if (!lan) throw Object.assign(new Error('LAN 不可用'), { code: 'lan_unavailable' })
         const mirrorBotCwd = normalizeCwd(input.cwd) ?? null
         let createdBot = null
         store.commit((draft) => {
@@ -205,11 +215,12 @@ export async function dispatch({ store, speaker, gate = null, lan = null, comman
           }
           draft.bots.push(createdBot)
         })
-        if (!lan) throw Object.assign(new Error('LAN 不可用'), { code: 'lan_unavailable' })
         await lan.setAgentInRoom(createTarget.id, createdBot.id, true)
         break
       }
       assertLocal(createTarget, '加 agent')
+      // 同上：房间坐满时要在 push 之前就报错，否则留下一个孤儿 bot。
+      assertCanAddMember(createTarget)
       const memberBotCwd = normalizeCwd(input.cwd) ?? null
       store.commit((draft) => {
         const bot = {

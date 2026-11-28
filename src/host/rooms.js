@@ -191,9 +191,21 @@ export function clearMessages(state, { roomId } = {}) {
   return room
 }
 
+/**
+ * 这间屋还能不能再坐一个人。
+ *
+ * 单独抽出来是为了让调用方**先校验再改状态**：commit 不是事务，`draft.bots.push(bot)`
+ * 之后再抛 room_full，那个 bot 会留在内存里，下一次落盘就进了 state.json ——
+ * 界面上多一个不属于任何房间的幽灵 agent，还没法删。
+ */
+export function assertCanAddMember(room) {
+  if (!room) fail('room_not_found')
+  if (room.members.length >= LIMITS.members) fail('room_full')
+}
+
 export function addMember(state, { roomId, member } = {}) {
   const room = requireRoom(state, roomId)
-  if (room.members.length >= LIMITS.members) fail('room_full')
+  assertCanAddMember(room)
   if (room.members.some((row) => row.id === member.id)) return getMember(room, member.id)
   const origin = normalizeOrigin(member.origin)
   // 颜色是这间屋里的一个座位：调用方给了就用它（agent 可能是人挑的），
