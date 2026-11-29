@@ -56,7 +56,7 @@ export const DEFAULT_RULES = {
   chairId: null, // 主持人 memberId：先把话交给它，它可以 @ 别人接力
   maxSpeakers: 3, // 一条人消息最多引出几个 agent 回复（含接力）
   maxDepth: 2, // agent 之间接力的最大层数
-  maxChars: 1200, // 单条消息上限
+  maxChars: 1200, // agent 建议回复长度，正文完整保留
   maxAutoRounds: 3, // agent 之间自动讨论最多几轮，到顶就 @ 房主拍板
 }
 
@@ -392,7 +392,7 @@ export function updateMember(state, { roomId, memberId, patch = {} } = {}) {
  */
 export function postMessage(state, { roomId, authorId, text, mentions, replyTo, origin, status = 'sent', opKey } = {}) {
   const room = requireRoom(state, roomId)
-  const body = clean(text, LIMITS.text)
+  const body = clean(text, getMember(room, authorId)?.kind === 'bot' ? Infinity : LIMITS.text)
   if (!body && status !== 'error') fail('message_empty')
   if (opKey) {
     const existing = room.messages.find((message) => message.opKey === opKey)

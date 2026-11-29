@@ -107,6 +107,31 @@ test('send：用本机已创建 agent 的身份发，绝不新建成员', async 
   assert.notEqual(boundBot.external, true)
 })
 
+for (const action of ['send', 'notify', 'ask']) {
+  for (const remote of [false, true]) {
+    test(`${action}：${remote ? 'LAN' : '本机'} 工具消息超过 8000 字仍保留结尾`, async () => {
+      const store = fakeStore()
+      const room = createRoom(store.state, { name: '长消息' })
+      addLocalAgent(store, room, 'backend-dev', 'bot_backend')
+      addLocalAgent(store, room, 'frontend-dev', 'bot_frontend')
+      const runtime = runtimeWith(store, [])
+      const sent = []
+      if (remote) {
+        room.remote = { host: '127.0.0.1', port: 1 }
+        runtime.lan = { send: async (input) => sent.push(input) }
+      }
+      const tool = createChatroomTool(runtime)
+      const body = '细节'.repeat(5000) + '\n最后一项：请保留。✅'
+      await tool.execute(
+        { action, as: 'backend-dev', to: ['frontend-dev'], text: body },
+        { agent: { id: 'sess-long' } },
+      )
+      const text = remote ? sent[0].text : room.messages.at(-1).text
+      assert.equal(text, action === 'notify' ? body : '@frontend-dev ' + body)
+    })
+  }
+}
+
 test('bind:false 只发不绑，成员会话不动', async () => {
   const store = fakeStore()
   const room = createRoom(store.state, { name: '联调' })

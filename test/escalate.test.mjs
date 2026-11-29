@@ -145,19 +145,35 @@ for (const targetKind of ['local', 'lan', 'human']) {
   })
 }
 
-test('单条消息上限真的执行：超长回复被截断，并提示下一条先给结论', async () => {
-  const state = emptyState()
-  const room = createRoom(state, { name: '长文' })
-  const store = fakeStore(state)
-  const bot = addBot(store, room, '后端', 'bot_long')
-  updateRoom(state, { roomId: room.id, rules: { maxChars: 120 } })
-  const long = '结论：可以。' + '细节'.repeat(200)
-  const speaker = createSpeaker({ store, runner: { async say() { return { text: long } } } })
-  await speaker.runRound({ roomId: room.id })
-  const posted = state.rooms[0].messages.find((message) => message.authorId === bot.id)
-  assert.ok(posted.text.length <= 120 + 20, '落库的消息不该超过上限')
-  assert.match(posted.text, /已截断/)
-})
+for (const remote of [false, true]) {
+  test(`${remote ? 'LAN' : '本机'} 回复超过建议字数及 8000 字：正文和结尾完整保留`, async () => {
+    const state = emptyState()
+    const room = createRoom(state, { name: '长文' })
+    const store = fakeStore(state)
+    const bot = remote
+      ? addMember(state, { roomId: room.id, member: {
+          id: 'remote_long', name: '后端', kind: 'bot', owner: 'peer', origin: { kind: 'lan', peer: 'peer' },
+        } })
+      : addBot(store, room, '后端', 'bot_long')
+    updateRoom(state, { roomId: room.id, rules: { maxChars: 120 } })
+    const long = '结论：可以。\n' + '细节'.repeat(5000) + '\n验证通过，下一步：完整交接。✅'
+    const speaker = createSpeaker({
+      store,
+      runner: { async say() { return { text: long } } },
+      dispatchRemote: async () => ({ text: long }),
+    })
+    await speaker.runRound({ roomId: room.id })
+    const posted = state.rooms[0].messages.find((message) => message.authorId === bot.id)
+    assert.equal(posted.text, long)
+    assert.doesNotMatch(posted.text, /已截断/)
+    const facts = speaker.buildFacts({ room, bot, at: 'mention' })
+    for (const compactMembers of [false, true]) {
+      const prompt = speaker.promptFromFacts(facts, { compactMembers })
+      assert.match(prompt, /建议控制在 120 字左右，内容完整优先/)
+      assert.doesNotMatch(prompt, /务必压缩|不超过 120 字/)
+    }
+  })
+}
 
 test('同一条人消息重复进来，只驱动同一个 agent 一轮', async () => {
   const state = emptyState()
@@ -416,21 +432,26 @@ test('提示词：成员表变了，下一轮要重新发全量', async () => {
   assert.ok(a)
 })
 
-test('提示词：被 @ 的原文按房间上限保留，600 字不被截断', () => {
-  const state = emptyState()
-  const room = createRoom(state, { name: '长文' })
-  updateRoom(state, { roomId: room.id, rules: { maxChars: 2000 } })
-  const store = fakeStore(state)
-  const bot = addBot(store, room, '阿甲', 'bot_long')
-  const long = '需'.repeat(600) // 恰好 600 字
-  assert.equal(long.length, 600)
-  postMessage(state, { roomId: room.id, authorId: state.self.id, text: '@阿甲 ' + long })
-  const speaker = createSpeaker({ store, runner: { async say() { return { text: '' } } } })
-  const facts = speaker.buildFacts({ room: state.rooms[0], bot: { id: bot.id, name: '阿甲' }, at: 'mention' })
-  const prompt = speaker.promptFromFacts(facts, { selfKey: 'host' })
-  assert.ok(prompt.includes(long), '600 字的原文要完整出现在提示词里')
-  assert.doesNotMatch(prompt, /…$/)
-})
+for (const authorKind of ['human', 'bot']) {
+  test(`提示词：${authorKind} 被 @ 原文超过建议长度仍完整交接且不重复`, () => {
+    const state = emptyState()
+    const room = createRoom(state, { name: '长文' })
+    const store = fakeStore(state)
+    const bot = addBot(store, room, '阿甲', 'bot_long')
+    const author = authorKind === 'human' ? state.self : addBot(store, room, '阿乙', 'bot_sender')
+    const long = '需'.repeat(authorKind === 'human' ? 6000 : 10000) + '最后一项要求✅'
+    const text = '@阿甲 ' + long
+    postMessage(state, { roomId: room.id, authorId: author.id, text })
+    const speaker = createSpeaker({ store, runner: { async say() { return { text: '' } } } })
+    const facts = speaker.buildFacts({ room, bot, at: 'mention' })
+    assert.equal(facts.waiting.text, text)
+    for (const compactMembers of [false, true]) {
+      const prompt = speaker.promptFromFacts(facts, { selfKey: 'host', compactMembers })
+      assert.ok(prompt.includes(long), '当前交接原文必须完整出现在提示词里')
+      assert.equal(prompt.split('最后一项要求✅').length - 1, 1, '不要在最近对话里重复附上原文')
+    }
+  })
+}
 
 test('提示词：没写主题时不硬塞一句写死的目标', () => {
   const state = emptyState()

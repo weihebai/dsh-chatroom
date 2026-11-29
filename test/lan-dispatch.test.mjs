@@ -95,6 +95,47 @@ function openPoll(port, path) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
+for (const mode of ['normal', 'late-replace', 'late-append']) {
+  test(`LAN 长回复 ${mode}：超过 8000 字仍完整回传`, async () => {
+    await withHost(async ({ port, room, routes }) => {
+      const joined = await post(port, '/lan/join', joinBody(room.code))
+      assert.equal(joined.status, 200, joined.raw)
+      const peerId = joined.json.value.peerId
+      await call(routes, 'command', { action: 'msg.send', input: { roomId: room.id, text: '@阿乙 干活' } })
+      const claimed = await get(port, `/lan/assignments?peerId=${encodeURIComponent(peerId)}`)
+      assert.equal(claimed.status, 200, claimed.raw)
+      const assignment = claimed.json.value.assignment
+      assert.ok(assignment)
+
+      if (mode !== 'normal') {
+        await until(async () => {
+          const view = await call(routes, 'snapshot', {})
+          return view.value.rooms.find((row) => row.id === room.id).messages.some((m) => m.authorName === '阿乙' && m.status === 'error')
+        }, { label: '超时占位已写入', timeoutMs: 3000 })
+        if (mode === 'late-append') {
+          const extra = await post(port, '/lan/message', { peerId, authorBotId: 'a1', text: '另一次补充', silent: true })
+          assert.equal(extra.status, 200, extra.raw)
+        }
+      }
+
+      const text = '结论：已完成。\n' + '细节'.repeat(5000) + '\n下一步：完整保留结尾。✅'
+      const replied = await post(port, '/lan/reply', { peerId, assignmentId: assignment.id, text })
+      assert.equal(replied.status, 200, replied.raw)
+      if (mode !== 'normal') assert.equal(replied.json.value.late, 'delivered')
+      const live = await until(async () => {
+        const view = await call(routes, 'snapshot', {})
+        const row = view.value.rooms.find((item) => item.id === room.id)
+        return row.messages.some((m) => m.text === text) ? row : null
+      }, { label: '完整长回复入库', timeoutMs: 2000 })
+      const messages = live.messages.filter((m) => m.authorName === '阿乙')
+      assert.equal(messages.at(-1).text, text)
+      assert.equal(messages.length, mode === 'late-append' ? 3 : 1)
+      assert.equal(messages.at(-1).status, 'sent')
+      assert.equal(messages.at(-1).origin.kind, 'lan')
+    }, { assignTimeout: 500 })
+  })
+}
+
 test('领取途中连接断了：那条派发没丢，下一次轮询还能领到', async () => {
   await withHost(async ({ port, room, routes }) => {
     const joined = await post(port, '/lan/join', joinBody(room.code))

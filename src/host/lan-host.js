@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { hostname } from 'node:os'
 import {
   addMember,
+  clean,
   getMember,
   getRoom,
   markRead,
@@ -875,27 +876,25 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
     if (Date.now() - expired.at > LATE_GRACE) fail('assignment_expired', '这一轮已经结束了。')
     recentlyDone.delete(key)
     if (denied || error !== undefined) return { ok: true, late: 'failed' }
-    const body = String(text ?? '')
+    const body = clean(text, Infinity)
     if (!body) return { ok: true, late: 'empty' }
     store.commit((state) => {
       const room = getRoom(state, expired.roomId)
       if (!room) return
       const member = room.members.find((row) => row.id === expired.memberId)
       if (!member) return
-      const max = room.rules.maxChars || 1200
-      const clean = body.length > max ? body.slice(0, max) + ' …（超出 ' + max + ' 字上限，已截断）' : body
       for (let index = room.messages.length - 1; index >= 0; index -= 1) {
         const message = room.messages[index]
         if (message.authorId !== member.id) continue
         if (message.status === 'error') {
-          message.text = clean
+          message.text = body
           message.status = 'sent'
           message.at = new Date().toISOString()
           return
         }
         break
       }
-      postMessage(state, { roomId: expired.roomId, authorId: member.id, text: clean })
+      postMessage(state, { roomId: expired.roomId, authorId: member.id, text: body })
     })
     log('assignment_late_delivered', { roomId: expired.roomId, memberId: expired.memberId })
     return { ok: true, late: 'delivered' }

@@ -50,6 +50,26 @@ test('重启后房间、消息、成员、已读游标都还在（真写盘再�
   await again.close()
 })
 
+test('agent 长回复超过 8000 字：落盘并重开后结尾仍在', async () => {
+  const dir = await tempDir()
+  const store = await Store.open(dir)
+  const text = '细节'.repeat(5000) + '\n最后一项验收。✅'
+  let roomId
+  store.commit((draft) => {
+    const room = createRoom(draft, { name: '完整长回复' })
+    roomId = room.id
+    addMember(draft, { roomId, member: { id: 'm_long', kind: 'bot', name: '长回复', botId: 'b_long', sessionId: 's_long' } })
+    postMessage(draft, { roomId, authorId: 'm_long', text })
+  })
+  await store.close()
+  const again = await Store.open(dir)
+  try {
+    assert.equal(getRoom(again.state, roomId).messages[0].text, text)
+  } finally {
+    await again.close()
+  }
+})
+
 test('state.json 坏了不挡启动：坏文件改名留档，从空状态起步', async () => {
   const dir = await tempDir()
   const file = join(dir, 'state.json')

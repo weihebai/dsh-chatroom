@@ -212,7 +212,7 @@ export function createChatroomTool(runtime, { log = () => {} } = {}) {
     }
 
     const room = resolveRoom(state, input.room ?? input.roomId)
-    const body = clip(input.text, 8000).trim()
+    const body = String(input.text ?? '').trim()
     const names = Array.isArray(input.to) ? input.to.map((name) => clip(name, 60).trim()).filter(Boolean) : []
 
     if (action === 'leave') {

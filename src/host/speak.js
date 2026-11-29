@@ -71,7 +71,7 @@ export function promptFactsFor({ room, bot, at }) {
     })
     .join('\n')
   const mine = visible.filter((message) => message.authorId === bot.id).at(-1)
-  // 用户原文要保全：400 字是历史上为了瘦 prompt 加的硬截断，长任务会被截掉真正的要求。
+  // 当前交接原文完整保留；maxChars 只作为回复长度建议。
   const maxChars = Math.max(1, Number(room.rules.maxChars) || 1200)
   return {
     botName: bot.name,
@@ -84,7 +84,7 @@ export function promptFactsFor({ room, bot, at }) {
     maxChars,
     at,
     overLimit: Boolean(mine && mine.text.length > maxChars),
-    waiting: waiting ? { id: waiting.id, authorName: waiting.authorName, text: waiting.text.slice(0, maxChars) } : null,
+    waiting: waiting ? { id: waiting.id, authorName: waiting.authorName, text: waiting.text } : null,
     members: room.members.map((member) => ({
       name: member.name,
       kind: member.kind === 'human' ? 'human' : 'agent',
@@ -96,7 +96,7 @@ export function promptFactsFor({ room, bot, at }) {
   }
 }
 
-/** 固定身份、房间、主题、职责、回复上限与成员名单的指纹。 */
+/** 固定身份、房间、主题、职责、建议回复长度与成员名单的指纹。 */
 export function factsFingerprint(facts) {
   return JSON.stringify({
     botName: facts.botName,
@@ -145,8 +145,8 @@ export function promptFromFacts(facts, { selfKey = 'host', compactMembers = fals
         '',
         ask,
         facts.waiting && facts.at === 'mention' ? '要处理的原文：' + facts.waiting.text : '',
-        '回复要求：中文；不超过 ' + facts.maxChars + ' 字；只输出这一条消息。',
-        facts.overLimit ? '（你上一条超了 ' + facts.maxChars + ' 字上限，这条务必压缩。）' : '',
+        '回复要求：中文；建议控制在 ' + facts.maxChars + ' 字左右，内容完整优先；只输出这一条消息。',
+        facts.overLimit ? '（上一条较长，请精简重复说明，保留必要信息。）' : '',
       ]
     : [
         identity,
@@ -160,8 +160,8 @@ export function promptFromFacts(facts, { selfKey = 'host', compactMembers = fals
         '',
         ask,
         facts.waiting && facts.at === 'mention' ? '要处理的原文：' + facts.waiting.text : '',
-        '回复要求：中文；第一句给结论或进展；写清改了什么、验证结果、下一步或卡点；不要寒暄、不要复述、不要只回「收到」；不超过 ' + facts.maxChars + ' 字；只输出这一条消息。',
-        facts.overLimit ? '（你上一条超了 ' + facts.maxChars + ' 字上限，这条务必压缩。）' : '',
+        '回复要求：中文；第一句给结论或进展；写清改了什么、验证结果、下一步或卡点；不要寒暄、不要复述、不要只回「收到」；建议控制在 ' + facts.maxChars + ' 字左右，内容完整优先；只输出这一条消息。',
+        facts.overLimit ? '（上一条较长，请精简重复说明，保留必要信息。）' : '',
       ]
   return lines.filter((line) => line !== '').join('\n')
 }
@@ -542,11 +542,7 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
         if (state.bots.includes(directoryBot)) directoryBot.lastError = null
       }
       // 不传 origin：postMessage 会用发言人自己的 origin，远程 agent 的话不会被标成本机。
-      // maxChars 是房间规则，必须真的执行：只写在提示词里，模型会一路写到几千字。
-      const max = room.rules.maxChars || 1200
-      const raw = String(text ?? '').trim()
-      const body = raw.length > max ? raw.slice(0, max) + ' …（超出 ' + max + ' 字上限，已截断）' : raw
-      postMessage(state, { roomId, authorId: memberId, text: body })
+      postMessage(state, { roomId, authorId: memberId, text })
     })
   }
 
