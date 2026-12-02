@@ -73,6 +73,33 @@ export function promptFactsFor({ room, bot, at }) {
   const mine = visible.filter((message) => message.authorId === bot.id).at(-1)
   // 当前交接原文完整保留；maxChars 只作为回复长度建议。
   const maxChars = Math.max(1, Number(room.rules.maxChars) || 1200)
+  // 「这条消息在回应哪条」：人主动 @ 时如果带上了 replyTo（引用某条更早的消息），
+  // 被引用那条要**完整**递给模型，而不是靠「最近 6 条」碰运气 —— 这正是
+  // 「我 @ 我的 agent 去干上面说过的某件事，结果上下文里没有那件事」的根因。
+  // 沿 replyTo 链往回追，最多 4 跳、去重、跳过失败/说明占位，防止环。
+  const quoted = []
+  {
+    const seen = new Set()
+    let cursorMessage = waiting ?? visible.at(-1) ?? null
+    let hop = 0
+    while (cursorMessage && hop < 4) {
+      const ref = Number.isSafeInteger(cursorMessage.replyTo) ? cursorMessage.replyTo : null
+      if (ref === null) break
+      if (seen.has(ref)) break
+      seen.add(ref)
+      const target = visible.find((message) => message.seq === ref)
+      if (!target) break
+      quoted.unshift({
+        authorName: target.authorName,
+        authorKind: target.authorKind,
+        origin: target.origin?.kind === 'lan' ? 'lan' : 'local',
+        text: target.text,
+        seq: target.seq,
+      })
+      cursorMessage = target
+      hop += 1
+    }
+  }
   return {
     botName: bot.name,
     // 这个 agent 自己那台机器在 members[].machineKey 里叫什么。执行方拿它当 selfKey：
@@ -85,6 +112,7 @@ export function promptFactsFor({ room, bot, at }) {
     at,
     overLimit: Boolean(mine && mine.text.length > maxChars),
     waiting: waiting ? { id: waiting.id, authorName: waiting.authorName, text: waiting.text } : null,
+    quoted,
     members: room.members.map((member) => ({
       name: member.name,
       kind: member.kind === 'human' ? 'human' : 'agent',
@@ -135,6 +163,15 @@ export function promptFromFacts(facts, { selfKey = 'host', compactMembers = fals
     : facts.at === 'round'
       ? '就上面的话题补一句你的结论或反驳，不要复述别人。'
       : (facts.waiting ? '「' + facts.waiting.authorName + '」等你处理（原文见下）。' : '有人等你回复。') + '先动手：读代码/改文件/跑命令，做完再回一条结果。'
+  // 被引用（这条消息在回应）的那些原文：完整给出，让模型知道「说的是哪件事」。
+  const quotedBlock = (facts.quoted && facts.quoted.length)
+    ? '被回复的原文（这条消息在回应下面的内容，完整给出）：\n' +
+      facts.quoted.map((row) => {
+        const who = row.authorName + '（' + (row.authorKind === 'human' ? '人' : 'agent') + '）'
+        const origin = row.origin === 'lan' ? '〔远程〕' : ''
+        return origin + who + '：' + row.text
+      }).join('\n')
+    : ''
   const lines = compactMembers
     ? [
         identity,
@@ -143,6 +180,7 @@ export function promptFromFacts(facts, { selfKey = 'host', compactMembers = fals
         '最近对话：',
         facts.transcript || '（还没有人说话）',
         '',
+        quotedBlock,
         ask,
         facts.waiting && facts.at === 'mention' ? '要处理的原文：' + facts.waiting.text : '',
         '回复要求：中文；建议控制在 ' + facts.maxChars + ' 字左右，内容完整优先；只输出这一条消息。',
@@ -158,6 +196,7 @@ export function promptFromFacts(facts, { selfKey = 'host', compactMembers = fals
         '最近对话：',
         facts.transcript || '（还没有人说话）',
         '',
+        quotedBlock,
         ask,
         facts.waiting && facts.at === 'mention' ? '要处理的原文：' + facts.waiting.text : '',
         '回复要求：中文；第一句给结论或进展；写清改了什么、验证结果、下一步或卡点；不要寒暄、不要复述、不要只回「收到」；建议控制在 ' + facts.maxChars + ' 字左右，内容完整优先；只输出这一条消息。',
@@ -366,6 +405,8 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
   async function relay({ roomId, fresh, depth, budget, spoke, token, trigger, stall }) {
     const created = fresh.messages.at(-1)
     const targets = mentionedBots(fresh, created)
+    // 接力出去的那一轮，是被「这条刚说出口的回复」@ 起来的：它的 replyTo 就是这条的 seq。
+    const createdSeq = Number.isSafeInteger(created?.seq) ? created.seq : null
     if (depth < fresh.rules.maxDepth && budget.left > 0) {
       for (const target of targets) {
         if (budget.left <= 0) {
@@ -374,7 +415,7 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
         }
         // 这一轮已经被「停下」了：接力也别再往下传。
         if (epochs.get(roomId) !== token) break
-        await speakOne({ roomId, botId: target.id, at: 'mention', depth: depth + 1, budget, spoke, token, trigger, stall })
+        await speakOne({ roomId, botId: target.id, at: 'mention', depth: depth + 1, budget, spoke, token, trigger, stall, triggerSeq: createdSeq })
       }
     } else if (targets.length && stall) {
       // 到了接力层数上限：还有 @ 没传下去，界面要能说清是「层数到顶」而不是没人理。
@@ -382,7 +423,7 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
     }
   }
 
-  async function speakOne({ roomId, botId, at, depth, budget, spoke, token, trigger = null, stall = null }) {
+  async function speakOne({ roomId, botId, at, depth, budget, spoke, token, trigger = null, stall = null, triggerSeq = null }) {
     if (budget.left <= 0) return
     // 一轮之内同一个人只说一次：主持人的 @ 和全员队列点到同一个人时，
     // 后到的那次直接跳过，把预算留给还没开口的人。
@@ -439,7 +480,7 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
       })
       // 被拒 / 被停：这一轮到此为止，不落消息。
       if (text === null) return
-      complete(roomId, directoryBot, botId, text, token)
+      complete(roomId, directoryBot, botId, text, token, triggerSeq)
       await relay({ roomId, fresh: roomOrFail(roomId), depth, budget, spoke, token, trigger, stall })
     } catch (error) {
       // 对面的机器自己没过授权那道门：那是它的选择，不是「它坏了」。
@@ -525,9 +566,9 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
     })
   }
 
-  function complete(roomId, directoryBot, memberId, text, token) {
+  function complete(roomId, directoryBot, memberId, text, token, replyTo = null) {
     /**
-     * 用户按过「停下这一轮」之后，旧回合才跑完：这句话不属于现在这一轮（可能已经开了新的一轮，
+     * 用户按过「停下这一轮」之后，旧回合才跑完：这句话不属于现在这一轮（可能已经开的新的一轮，
      * 甚至屋子被清空了）。落进房间就是「停了还在说」，清空之后又冒出来一句更莫名其妙。
      */
     if (token !== undefined && epochs.get(roomId) !== token) {
@@ -542,7 +583,10 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
         if (state.bots.includes(directoryBot)) directoryBot.lastError = null
       }
       // 不传 origin：postMessage 会用发言人自己的 origin，远程 agent 的话不会被标成本机。
-      postMessage(state, { roomId, authorId: memberId, text })
+      // replyTo：这一句是回应哪条消息（被它 @ 起来的）。只在指向本屋里真实存在的那条时才带上，
+      // 免得清空历史后 seq 悬空，界面去引用一条不存在的消息。
+      const target = Number.isSafeInteger(replyTo) && room.messages.some((row) => row.seq === replyTo) ? replyTo : null
+      postMessage(state, { roomId, authorId: memberId, text, replyTo: target })
     })
   }
 
@@ -653,6 +697,8 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
       kind: !directed && rules.chairId && fresh[0]?.id === rules.chairId ? 'chair' : 'mention',
       // 这条人消息是从哪台机器来的：别的机器来的话，本机 agent 的回合要先过授权门。
       trigger: triggerOf(message),
+      // 这一轮每个人回的，都是对「这条人消息」的回应：replyTo 指向它。
+      triggerSeq: Number.isSafeInteger(message.seq) ? message.seq : null,
     })
     return true
   }
@@ -736,7 +782,7 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
     return run(roomId, [member], { kind: 'round', trigger: { kind: 'local', name: null, machine: null, authorKind: 'human' } })
   }
 
-  function run(roomId, queue, { kind, trigger = null }) {
+  function run(roomId, queue, { kind, trigger = null, triggerSeq = null }) {
     if (running.has(roomId)) fail('room_busy', '这间屋子正在发言，等这一轮结束。')
     const cap = Math.max(1, roomOrFail(roomId).rules.maxSpeakers)
     const budget = { left: cap }
@@ -766,6 +812,7 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
             token,
             trigger,
             stall,
+            triggerSeq,
           })
         }
         postStallNotice(roomId, stall, cap, token)

@@ -941,3 +941,63 @@ test('房间坐满时加 agent：命令失败，且 state.bots 不多出东西',
     await dispose()
   }
 })
+
+// ---- replyTo：回复链 ----
+
+test('agent 的回话自动带 replyTo，指向 @ 它的那条消息', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'chatroom-'))
+  const { ctx, routes } = fakeCtx(dir)
+  const dispose = await apply(ctx)
+  try {
+    const created = await call(routes, 'command', { action: 'room.create', input: { name: '回复链' } })
+    const roomId = created.value.rooms[0].id
+    await call(routes, 'command', { action: 'member.createBot', input: { roomId, name: 'A' } })
+    await call(routes, 'command', { action: 'msg.send', input: { roomId, text: '@A 报一下缺口。' } })
+    await tick(250)
+    const snap = (await call(routes, 'snapshot', {})).value
+    const msgs = snap.rooms[0].messages
+    assert.equal(msgs.length, 2, '人 1 条 + agent 1 条')
+    const human = msgs.find((m) => m.authorKind === 'human')
+    const reply = msgs.find((m) => m.authorKind === 'bot')
+    assert.equal(reply.replyTo, human.seq, 'agent 的回复应带着被它 @ 的那条的 seq')
+  } finally {
+    await dispose()
+  }
+})
+
+test('人带 replyTo 发消息：被引用的原文完整进 prompt，且本条 replyTo 落库', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'chatroom-'))
+  const { ctx, routes, prompts } = fakeCtx(dir)
+  const dispose = await apply(ctx)
+  try {
+    const created = await call(routes, 'command', { action: 'room.create', input: { name: '引用上下文' } })
+    const roomId = created.value.rooms[0].id
+    await call(routes, 'command', { action: 'member.createBot', input: { roomId, name: 'A' } })
+    // 先有一条「上面说过的那件事」。
+    await call(routes, 'command', { action: 'msg.send', input: { roomId, text: '里程碑：尾货清仓价按 7.1% 挂出，这个结论要记住。' } })
+    const snap1 = (await call(routes, 'snapshot', {})).value
+    const targetSeq = snap1.rooms[0].messages[0].seq
+    // 再灌几条闲聊，把那条里程碑挤出「最近 6 条」之外。
+    for (let index = 0; index < 8; index += 1) {
+      await call(routes, 'command', { action: 'msg.send', input: { roomId, text: `闲聊 ${index}` } })
+    }
+    prompts.length = 0
+    // 人主动 @ 自己的 agent 去干「上面说过的某件事」，带 replyTo 指向那条里程碑。
+    const sent = await call(routes, 'command', {
+      action: 'msg.send',
+      input: { roomId, text: '@A 按刚才那个结论往下做。', replyTo: targetSeq },
+    })
+    assert.equal(sent.ok, true, JSON.stringify(sent.error))
+    // 本条消息的 replyTo 也真的落进了状态。
+    const snap2 = (await call(routes, 'snapshot', {})).value
+    const withRef = snap2.rooms[0].messages.find((m) => m.text.includes('按刚才那个结论'))
+    assert.equal(withRef.replyTo, targetSeq)
+    await tick(250)
+    assert.equal(prompts.length, 1, '被 @ 的 agent 应当被驱动一轮')
+    // 关键：即使那条里程碑早已不在「最近 6 条」里，被引用原文仍完整出现在 prompt 里。
+    assert.match(prompts[0].text, /尾货清仓价按 7\.1% 挂出/, '被 replyTo 引用的原文要完整进 prompt')
+    assert.match(prompts[0].text, /被回复的原文/)
+  } finally {
+    await dispose()
+  }
+})
