@@ -77,6 +77,9 @@ export function createLanBridge({ store, runner, gate = null, log = () => {}, ma
     announceAgents: (onlyId) => guest.announceAgents(onlyId),
     // 某间屋的 agent 名单增删：只改这一条链接（这一间屋），不碰 agent 本体和别的房间。
     setAgentInRoom: (roomId, botId, included) => guest.setAgentInRoom(roomId, botId, included),
+    // 镜像房间的规则 / 记录在宿主那台：所有成员都能改，改完宿主把新投影带回来。
+    updateRoom: (args) => guest.updateRoom(args),
+    clearRoom: (args) => guest.clearRoom(args),
     linkByRoom: (roomId) => guest.linkByRoom(roomId),
   }
 }

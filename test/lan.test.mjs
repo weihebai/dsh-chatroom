@@ -153,13 +153,26 @@ test('LAN 全链路：加入 → 双向发言 → 派发远程 agent → 回传�
     const cleared = await snapshot(guest)
     assert.equal(cleared.rooms.find((room) => room.remote).unread, 0)
 
-    // ---- 镜像房间不许在本地改规则：规则只有一份，在那台机器上
-    const refused = await call(guest.routes, 'command', {
+    // ---- 镜像房间也能改规则：所有成员都能改，改动落到宿主那一份唯一的规则上
+    const updated = await call(guest.routes, 'command', {
       action: 'room.update',
       input: { roomId: guestMirror.id, rules: { roundRobin: true } },
     })
-    assert.equal(refused.ok, false)
-    assert.equal(refused.error.code, 'remote_room')
+    assert.equal(updated.ok, true, JSON.stringify(updated.error))
+    const hostRules = await until(async () => {
+      const view = await snapshot(host)
+      const room = view.rooms.find((row) => row.id === hostRoom.id)
+      return room.rules.roundRobin === true ? room : null
+    }, { label: '加入方改的规则落到宿主' })
+    assert.equal(hostRules.rules.roundRobin, true)
+
+    // ---- 解散仍然只有房主能做：加入方调 room.dissolve 会被拒
+    const noDissolve = await call(guest.routes, 'command', {
+      action: 'room.dissolve',
+      input: { roomId: guestMirror.id },
+    })
+    assert.equal(noDissolve.ok, false)
+    assert.equal(noDissolve.error.code, 'remote_room')
 
     // ---- 离开：宿主的成员被撤掉，加入方的镜像也没了
     await command(guest, 'lan.leave', { linkId: link.id })

@@ -4,6 +4,7 @@ import { hostname } from 'node:os'
 import {
   addMember,
   clean,
+  clearMessages,
   getMember,
   getRoom,
   markRead,
@@ -13,6 +14,7 @@ import {
   removeMember,
   removePeer,
   seatOf,
+  updateRoom,
 } from './rooms.js'
 import { ASSIGN_TIMEOUT, MAX_BODY, PEER_IDLE, WAIT_MS, fail, lanAddresses } from './lan.js'
 import { pageMessages, projectForPeer, roomSignature } from './project.js'
@@ -1129,6 +1131,44 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
       const input = await readJson(request)
       const peer = requirePeer(input.peerId)
       return syncAgents(peer, input.agents)
+    },
+    'POST /lan/room/update': async (request, response, url) => {
+      /**
+       * 加入方改规则 / 名字 / 主题。
+       *
+       * 规则只有一份，始终存在宿主这边：房间里任何一个成员都能改（不再只限房主），
+       * 所以这条端点和房主本机那条 room.update 走同一个 updateRoom，校验也一致。
+       * 房间只认 peer 绑定的那一间（peer.roomId），无论请求体里写的是哪间都改不到别人屋里。
+       */
+      const input = await readJson(request)
+      const peer = requirePeer(input.peerId)
+      const room = getRoom(store.state, peer.roomId)
+      if (!room) fail('room_not_found', '这间屋子已经不在了。')
+      store.commit((draft) =>
+        updateRoom(draft, {
+          roomId: peer.roomId,
+          name: typeof input.name === 'string' ? input.name : undefined,
+          topic: typeof input.topic === 'string' ? input.topic : undefined,
+          rules: input.rules && typeof input.rules === 'object' ? input.rules : undefined,
+        }),
+      )
+      wake()
+      return { snapshot: viewFor(peer) }
+    },
+    'POST /lan/room/clear': async (request, response, url) => {
+      /**
+       * 加入方清空聊天记录。
+       *
+       * 记录也只在宿主这份状态里：任何成员都能清，清完把新投影回给这台机器，
+       * 它本地的镜像当场跟着空，而不是等下一轮长轮询。
+       */
+      const input = await readJson(request)
+      const peer = requirePeer(input.peerId)
+      const room = getRoom(store.state, peer.roomId)
+      if (!room) fail('room_not_found', '这间屋子已经不在了。')
+      store.commit((draft) => clearMessages(draft, { roomId: peer.roomId }))
+      wake()
+      return { snapshot: viewFor(peer) }
     },
     'POST /lan/leave': async (request, response, url) => {
       const input = await readJson(request)

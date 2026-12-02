@@ -138,14 +138,28 @@ export async function dispatch({ store, speaker, gate = null, lan = null, comman
       return
     },
     'room.update': async () => {
-      assertLocal(roomOf(input.roomId), '改规则')
+      const target = roomOf(input.roomId)
+      // 镜像房间的规则在宿主那台：所有成员都能改，但改的必须是那份唯一的规则。
+      if (target?.remote) {
+        requireLan()
+        await lan.updateRoom({ roomId: target.id, name: input.name, topic: input.topic, rules: input.rules })
+        return
+      }
+      assertLocal(target, '改规则')
       store.commit((draft) =>
         updateRoom(draft, { roomId: input.roomId, name: input.name, topic: input.topic, rules: input.rules }),
       )
       return
     },
     'room.clear': async () => {
-      assertLocal(roomOf(input.roomId), '清空聊天记录')
+      const target = roomOf(input.roomId)
+      // 镜像房间的记录在宿主那台：所有成员都能清，清完宿主把新投影回给这边。
+      if (target?.remote) {
+        requireLan()
+        await lan.clearRoom({ roomId: target.id })
+        return
+      }
+      assertLocal(target, '清空聊天记录')
       store.commit((draft) => clearMessages(draft, { roomId: input.roomId }))
       // 正在跑的那一轮随它去：记录都清了，它再吐出来的话也没地方落。
       speaker?.forget?.(input.roomId)

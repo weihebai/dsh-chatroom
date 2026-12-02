@@ -819,6 +819,41 @@ export function createLanGuest({ store, runner, gate = null, log = () => {} } = 
     return announceAgents(record.id)
   }
 
+  /**
+   * 改这间镜像屋的规则 / 名字 / 主题。
+   *
+   * 规则只有一份，在宿主那台：这里只把改动转过去，再把宿主回的投影刷回本地镜像。
+   * 所有成员都能改（不再只限房主），所以这条路和发言、改名同一条鉴权：peer 凭据。
+   */
+  async function updateRoom({ roomId, name, topic, rules }) {
+    const record = linkByRoom(roomId)
+    if (!record) fail('remote_room_unknown', '这间屋子不是从别的机器同步来的。')
+    return withPeer(record, async (peer) => {
+      const value = await postJson(
+        `${baseUrl(peer.host, peer.port)}/lan/room/update`,
+        { peerId: peer.peerId, name, topic, rules },
+        { timeoutMs: 10_000 },
+      )
+      if (value?.snapshot) applyRemote(peer.id, value.snapshot)
+      return value
+    })
+  }
+
+  /** 清空这间镜像屋的历史：记录在宿主那台，清完用回执里的投影刷新镜像。 */
+  async function clearRoom({ roomId }) {
+    const record = linkByRoom(roomId)
+    if (!record) fail('remote_room_unknown', '这间屋子不是从别的机器同步来的。')
+    return withPeer(record, async (peer) => {
+      const value = await postJson(
+        `${baseUrl(peer.host, peer.port)}/lan/room/clear`,
+        { peerId: peer.peerId },
+        { timeoutMs: 10_000 },
+      )
+      if (value?.snapshot) applyRemote(peer.id, value.snapshot)
+      return value
+    })
+  }
+
   async function leave(linkId) {
     const record = linkById(linkId)
     stopRuntime(linkId)
@@ -876,5 +911,5 @@ export function createLanGuest({ store, runner, gate = null, log = () => {} } = 
     for (const linkId of [...runtimes.keys()]) stopRuntime(linkId)
   }
 
-  return { join, leave, send, read, page, rename, setColor, resume, stop, snapshotView, linkByRoom, links, announceAgents, setAgentInRoom }
+  return { join, leave, send, read, page, rename, setColor, resume, stop, snapshotView, linkByRoom, links, announceAgents, setAgentInRoom, updateRoom, clearRoom }
 }
