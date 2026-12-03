@@ -162,7 +162,7 @@ export function promptFromFacts(facts, { selfKey = 'host', compactMembers = fals
     ? '你现在是主持人：一句话点明分歧，给出你的判断，需要谁补就 @ 谁。'
     : facts.at === 'round'
       ? '就上面的话题补一句你的结论或反驳，不要复述别人。'
-      : (facts.waiting ? '「' + facts.waiting.authorName + '」等你处理（原文见下）。' : '有人等你回复。') + '先动手：读代码/改文件/跑命令，做完再回一条结果。'
+      : (facts.waiting ? '「' + facts.waiting.authorName + '」等你处理（原文见下）。' : '有人等你回复。') + '先动手：读代码/改文件/跑命令，做完再回一条结果；结果用 chatroom 工具发回房间（@ 对方用 ask/send，只让人知道用 notify），别再在收尾里复述一遍。'
   // 被引用（这条消息在回应）的那些原文：完整给出，让模型知道「说的是哪件事」。
   const quotedBlock = (facts.quoted && facts.quoted.length)
     ? '被回复的原文（这条消息在回应下面的内容，完整给出）：\n' +
@@ -184,6 +184,7 @@ export function promptFromFacts(facts, { selfKey = 'host', compactMembers = fals
         ask,
         facts.waiting && facts.at === 'mention' ? '要处理的原文：' + facts.waiting.text : '',
         '回复要求：中文；建议控制在 ' + facts.maxChars + ' 字左右，内容完整优先；只输出这一条消息。',
+        '不要把「已回复」「消息已发到房间」「消息落在第几条」这类汇报再写成一条：你这一轮的正文本身会被当作一条消息发进房间，同一个结果说两遍只会刷屏。',
         facts.overLimit ? '（上一条较长，请精简重复说明，保留必要信息。）' : '',
       ]
     : [
@@ -200,6 +201,7 @@ export function promptFromFacts(facts, { selfKey = 'host', compactMembers = fals
         ask,
         facts.waiting && facts.at === 'mention' ? '要处理的原文：' + facts.waiting.text : '',
         '回复要求：中文；第一句给结论或进展；写清改了什么、验证结果、下一步或卡点；不要寒暄、不要复述、不要只回「收到」；建议控制在 ' + facts.maxChars + ' 字左右，内容完整优先；只输出这一条消息。',
+        '不要把「已回复」「消息已发到房间」「消息落在第几条」这类汇报再写成一条：你这一轮的正文本身会被当作一条消息发进房间，同一个结果说两遍只会刷屏。',
         facts.overLimit ? '（上一条较长，请精简重复说明，保留必要信息。）' : '',
       ]
   return lines.filter((line) => line !== '').join('\n')
