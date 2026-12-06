@@ -414,9 +414,8 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
   }
 
   /** 这条回复 @ 了谁，就在层数与预算允许的范围内继续传给谁。 */
-  async function relay({ roomId, fresh, depth, budget, spoke, token, trigger, stall }) {
-    if (escalated.has(roomId)) return
-    const created = fresh.messages.at(-1)
+  async function relay({ roomId, fresh, created, depth, budget, spoke, token, trigger, stall }) {
+    if (epochs.get(roomId) !== token || escalated.has(roomId)) return
     const targets = mentionedBots(fresh, created)
     // 接力出去的那一轮，是被「这条刚说出口的回复」@ 起来的：它的 replyTo 就是这条的 seq。
     const createdSeq = Number.isSafeInteger(created?.seq) ? created.seq : null
@@ -501,8 +500,9 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
       })
       // 被拒 / 被停：这一轮到此为止，不落消息。
       if (text === null) return
-      complete(roomId, directoryBot, botId, text, token, triggerSeq)
-      await relay({ roomId, fresh: roomOrFail(roomId), depth, budget, spoke, token, trigger, stall })
+      const created = complete(roomId, directoryBot, botId, text, token, triggerSeq)
+      if (!created || epochs.get(roomId) !== token) return
+      await relay({ roomId, fresh: roomOrFail(roomId), created, depth, budget, spoke, token, trigger, stall })
     } catch (error) {
       // 对面的机器自己没过授权那道门：那是它的选择，不是「它坏了」。
       // 落一条说明，而不是红色失败占位 —— 否则重试按钮会一直在，点了也还是不过。
@@ -596,7 +596,7 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
       log('turn_result_discarded', { roomId, memberId })
       return
     }
-    store.commit((state) => {
+    return store.commit((state) => {
       const room = getRoom(state, roomId)
       if (!room) return
       if (directoryBot) {
@@ -607,7 +607,7 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
       // replyTo：这一句是回应哪条消息（被它 @ 起来的）。只在指向本屋里真实存在的那条时才带上，
       // 免得清空历史后 seq 悬空，界面去引用一条不存在的消息。
       const target = Number.isSafeInteger(replyTo) && room.messages.some((row) => row.seq === replyTo) ? replyTo : null
-      postMessage(state, { roomId, authorId: memberId, text, replyTo: target })
+      return postMessage(state, { roomId, authorId: memberId, text, replyTo: target })
     })
   }
 

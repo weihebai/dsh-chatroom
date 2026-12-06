@@ -239,6 +239,44 @@ test('回复正文中的自动接力也先判断是否需要房主确认', async
   assert.match(room.messages.at(-1).text, /决策模型判断.*@我/)
 })
 
+test('已停止回合的迟到回复不会抢占新回合的语义决策', async () => {
+  const store = fakeStore(emptyState())
+  const room = createRoom(store.state, { name: '停止旧回合' })
+  addBot(store, room, '甲', 'a')
+  addBot(store, room, '乙', 'b')
+  addBot(store, room, '丙', 'c')
+  updateRoom(store.state, { roomId: room.id, rules: { decisionModel: decisionConfig } })
+  const oldTurn = deferredDecision()
+  const newDecision = deferredDecision()
+  const judgments = []
+  const called = []
+  const speaker = createSpeaker({
+    store,
+    judge: ({ message }) => { judgments.push(message.text); return newDecision.promise },
+    runner: { async say(bot) {
+      called.push(bot.name)
+      if (bot.name === '甲') return oldTurn.promise
+      return { text: bot.name === '乙' ? '@丙 新回合接力' : '接到新回合' }
+    } },
+  })
+  const send = (text) => {
+    const message = postMessage(store.state, { roomId: room.id, authorId: store.state.self.id, text })
+    speaker.afterHumanMessage({ roomId: room.id, messageId: message.id })
+  }
+  send('@甲 开始')
+  assert.deepEqual(called, ['甲'])
+  speaker.stop(room.id)
+  send('@乙 重新开始')
+  await nextTick()
+  assert.deepEqual(judgments, ['@丙 新回合接力'])
+  oldTurn.resolve({ text: '@丙 迟到的旧回复' })
+  await nextTick()
+  assert.deepEqual(judgments, ['@丙 新回合接力'])
+  newDecision.resolve(false)
+  await settle(store)
+  assert.deepEqual(called, ['甲', '乙', '丙'])
+})
+
 test('决策模型只接收当前讨论并严格读取布尔字段', async () => {
   const store = fakeStore(emptyState())
   const room = createRoom(store.state, { name: '模型协议', topic: '确认范围' })
