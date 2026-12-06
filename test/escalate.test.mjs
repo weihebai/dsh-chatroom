@@ -453,7 +453,7 @@ for (const authorKind of ['human', 'bot']) {
   })
 }
 
-test('提示词：不许把「已回复」这类汇报再写成一条', () => {
+test('提示词：交接任务需要继续执行，最终结果由房间自动发送', () => {
   const state = emptyState()
   const room = createRoom(state, { name: '不汇报' })
   const store = fakeStore(state)
@@ -465,7 +465,11 @@ test('提示词：不许把「已回复」这类汇报再写成一条', () => {
     const prompt = speaker.promptFromFacts(facts, { selfKey: 'host', compactMembers })
     assert.match(prompt, /不要把「已回复」/, '两种格式都要说清别再汇报一次')
     assert.match(prompt, /正文本身会被当作一条消息发进房间/, '要说清为什么会重复')
-    assert.match(prompt, /先动手/, '@ 回合仍要先执行再回复')
+    assert.match(prompt, /先动手，在本轮用可用工具逐项完成并验证/)
+    assert.match(prompt, /发出消息或收到回复后，继续处理剩余的核对和验证/)
+    assert.match(prompt, /不能以「我会核对」之类的计划结束本轮/)
+    assert.match(prompt, /最终答复会自动发到房间/)
+    assert.doesNotMatch(prompt, /结果用 chatroom 工具发回房间/)
   }
 })
 

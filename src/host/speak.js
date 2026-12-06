@@ -162,7 +162,13 @@ export function promptFromFacts(facts, { selfKey = 'host', compactMembers = fals
     ? '你现在是主持人：一句话点明分歧，给出你的判断，需要谁补就 @ 谁。'
     : facts.at === 'round'
       ? '就上面的话题补一句你的结论或反驳，不要复述别人。'
-      : (facts.waiting ? '「' + facts.waiting.authorName + '」等你处理（原文见下）。' : '有人等你回复。') + '先动手：读代码/改文件/跑命令，做完再回一条结果；结果用 chatroom 工具发回房间（@ 对方用 ask/send，只让人知道用 notify），别再在收尾里复述一遍。'
+      : [
+          facts.waiting ? '「' + facts.waiting.authorName + '」等你处理（原文见下）。' : '有人等你回复。',
+          '如果对方交给你核对、修改或验证的任务，先动手，在本轮用可用工具逐项完成并验证。',
+          '途中需要联系其他成员时可以用 chatroom 工具；发出消息或收到回复后，继续处理剩余的核对和验证。',
+          '还有可执行的步骤就继续做，不能以「我会核对」之类的计划结束本轮。遇到实际卡点时，说明已完成的部分、剩余事项和具体原因。',
+          '最终答复会自动发到房间，请直接写实际结果。',
+        ].join('\n')
   // 被引用（这条消息在回应）的那些原文：完整给出，让模型知道「说的是哪件事」。
   const quotedBlock = (facts.quoted && facts.quoted.length)
     ? '被回复的原文（这条消息在回应下面的内容，完整给出）：\n' +
