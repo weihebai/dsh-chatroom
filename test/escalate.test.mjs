@@ -467,7 +467,9 @@ test('提示词：交接任务需要继续执行，最终结果由房间自动�
     assert.match(prompt, /正文本身会被当作一条消息发进房间/, '要说清为什么会重复')
     assert.match(prompt, /先动手，在本轮用可用工具逐项完成并验证/)
     assert.match(prompt, /发出消息或收到回复后，继续处理剩余的核对和验证/)
+    assert.match(prompt, /只有需要明确交付或遇到实际阻塞时才 @ 其他成员/)
     assert.match(prompt, /不能以「我会核对」之类的计划结束本轮/)
+    assert.match(prompt, /最终答复只写新增结果、验证证据或阻塞原因/)
     assert.match(prompt, /最终答复会自动发到房间/)
     assert.doesNotMatch(prompt, /结果用 chatroom 工具发回房间/)
   }
