@@ -170,7 +170,7 @@ export async function dispatch({ store, speaker, gate = null, lan = null, comman
       store.commit((draft) => dissolveRoom(draft, { roomId: input.roomId }))
       // 屋子都没了，还在跑的那一轮不用再等下去：模型/远程那边能停就停，
       // 省掉一段没人会看见的等待，也不会在它收尾时把 agent 标成「上次失败」。
-      speaker?.stop(input.roomId)
+      speaker?.forget(input.roomId)
       return
     },
     'room.activate': async () => {
@@ -728,6 +728,7 @@ export function apply(ctx) {
         runtime.speaker = null
         runtime.lan = null
         // 还在等本机点按钮的那几条，随插件一起作废：留着只会让回合收不干净。
+        for (const room of store.state.rooms) if (speaker.isBusy(room.id)) speaker.stop(room.id)
         gate.dispose()
         await lan.dispose()
         for (const dispose of disposers.splice(0).reverse()) {

@@ -20,6 +20,7 @@ export function createLanBridge({ store, runner, gate = null, log = () => {}, ma
     machine,
     port,
     onHumanMessage: (args) => speaker?.afterHumanMessage(args),
+    onRoomClear: (roomId) => speaker?.forget(roomId),
   })
   const guest = createLanGuest({ store, runner, gate, log })
 

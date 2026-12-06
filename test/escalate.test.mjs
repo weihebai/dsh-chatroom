@@ -3,6 +3,8 @@ import test from 'node:test'
 import { emptyState } from '../src/host/state.js'
 import { addMember, createRoom, DEFAULT_RULES, postMessage, transcriptOf, updateRoom } from '../src/host/rooms.js'
 import { createSpeaker } from '../src/host/speak.js'
+import { judgeDiscussion } from '../src/host/decision.js'
+import { setImmediate as nextTick } from 'node:timers/promises'
 
 function fakeStore(state) {
   return {
@@ -119,6 +121,145 @@ test('自动讨论到顶：@ 房主拍板并停手，人说话后重新计数', 
   speaker.afterHumanMessage({ roomId: room.id, messageId: human.id })
   await settle(store)
   assert.equal(calls, 2, '人说话后应该重新开轮')
+})
+
+test('旧房间缺少轮数时使用 3 轮，且提醒只出现一次', async () => {
+  const store = fakeStore(emptyState())
+  const room = createRoom(store.state, { name: '旧房间' })
+  delete room.rules.maxAutoRounds
+  const a = addBot(store, room, '甲', 'a')
+  addBot(store, room, '乙', 'b')
+  let calls = 0
+  const speaker = createSpeaker({ store, runner: { async say() { calls += 1; return { text: '收到' } } } })
+  for (let index = 0; index < 5; index += 1) {
+    const message = postMessage(store.state, { roomId: room.id, authorId: a.id, text: '@乙 接着核对' })
+    speaker.afterHumanMessage({ roomId: room.id, messageId: message.id })
+    await settle(store)
+  }
+  assert.equal(calls, 3)
+  const notices = room.messages.filter((row) => row.status === 'notice')
+  assert.equal(notices.length, 1)
+  assert.match(notices[0].text, /已达 3 轮上限/)
+})
+
+const decisionConfig = { enabled: true, url: 'https://model.example/v1', model: 'decision' }
+
+function deferredDecision() {
+  let resolve, reject
+  const promise = new Promise((onResolve, onReject) => {
+    resolve = onResolve
+    reject = onReject
+  })
+  return { promise, resolve, reject }
+}
+
+for (const outcome of [true, false, 'error']) {
+  test('语义判断结束后才决定是否派发下一轮：' + outcome, async () => {
+    const store = fakeStore(emptyState())
+    const room = createRoom(store.state, { name: '语义决策' })
+    const a = addBot(store, room, '甲', 'a')
+    addBot(store, room, '乙', 'b')
+    updateRoom(store.state, { roomId: room.id, rules: { decisionModel: decisionConfig } })
+    const deferred = deferredDecision()
+    const called = []
+    const speaker = createSpeaker({
+      store,
+      judge: () => deferred.promise,
+      runner: { async say(bot) { called.push(bot.name); return { text: '收到' } } },
+    })
+    const message = postMessage(store.state, { roomId: room.id, authorId: a.id, text: '@乙 核对金额' })
+    speaker.afterHumanMessage({ roomId: room.id, messageId: message.id })
+    await nextTick()
+    assert.equal(speaker.isBusy(room.id), true)
+    assert.deepEqual(called, [])
+    if (outcome === 'error') deferred.reject(new Error('provider offline'))
+    else deferred.resolve(outcome)
+    await nextTick()
+    await settle(store)
+    assert.deepEqual(called, outcome === true ? [] : ['乙'])
+    const notices = room.messages.filter((row) => row.status === 'notice')
+    if (outcome === true) {
+      assert.match(notices[0].text, /决策模型判断.*@我/)
+      const followup = postMessage(store.state, { roomId: room.id, authorId: a.id, text: '@乙 再问一次' })
+      speaker.afterHumanMessage({ roomId: room.id, messageId: followup.id })
+      await nextTick()
+      assert.deepEqual(called, [])
+      assert.equal(room.messages.filter((row) => row.status === 'notice').length, 1)
+    } else assert.equal(notices.length, 0)
+  })
+}
+
+test('人发言会让正在等待的旧语义判断失效', async () => {
+  const store = fakeStore(emptyState())
+  const room = createRoom(store.state, { name: '语义决策' })
+  const a = addBot(store, room, '甲', 'a')
+  addBot(store, room, '乙', 'b')
+  updateRoom(store.state, { roomId: room.id, rules: { decisionModel: decisionConfig } })
+  const deferred = deferredDecision()
+  const called = []
+  let signal
+  const speaker = createSpeaker({
+    store,
+    judge: (args) => { signal = args.signal; return deferred.promise },
+    runner: { async say(bot) { called.push(bot.name); return { text: '收到' } } },
+  })
+  const automatic = postMessage(store.state, { roomId: room.id, authorId: a.id, text: '@乙 上一件事' })
+  speaker.afterHumanMessage({ roomId: room.id, messageId: automatic.id })
+  await nextTick()
+  const queued = postMessage(store.state, { roomId: room.id, authorId: a.id, text: '@乙 仍是上一件事' })
+  speaker.afterHumanMessage({ roomId: room.id, messageId: queued.id })
+  const human = postMessage(store.state, { roomId: room.id, authorId: store.state.self.id, text: '@甲 开始新话题' })
+  speaker.afterHumanMessage({ roomId: room.id, messageId: human.id })
+  assert.equal(signal.aborted, true)
+  deferred.resolve(true)
+  await settle(store)
+  assert.deepEqual(called, ['甲'])
+  assert.equal(room.messages.some((row) => row.status === 'notice'), false)
+})
+
+test('回复正文中的自动接力也先判断是否需要房主确认', async () => {
+  const store = fakeStore(emptyState())
+  const room = createRoom(store.state, { name: '接力决策' })
+  addBot(store, room, '甲', 'a')
+  addBot(store, room, '乙', 'b')
+  updateRoom(store.state, { roomId: room.id, rules: { decisionModel: decisionConfig } })
+  const called = []
+  const speaker = createSpeaker({
+    store,
+    judge: async ({ message }) => {
+      assert.match(message.text, /@乙/)
+      return true
+    },
+    runner: { async say(bot) { called.push(bot.name); return { text: '@乙 等房主确认方案' } } },
+  })
+  const message = postMessage(store.state, { roomId: room.id, authorId: store.state.self.id, text: '@甲 开始' })
+  speaker.afterHumanMessage({ roomId: room.id, messageId: message.id })
+  await settle(store)
+  assert.deepEqual(called, ['甲'])
+  assert.match(room.messages.at(-1).text, /决策模型判断.*@我/)
+})
+
+test('决策模型只接收当前讨论并严格读取布尔字段', async () => {
+  const store = fakeStore(emptyState())
+  const room = createRoom(store.state, { name: '模型协议', topic: '确认范围' })
+  const a = addBot(store, room, '甲', 'a')
+  postMessage(store.state, { roomId: room.id, authorId: a.id, text: '旧话题标记' })
+  postMessage(store.state, { roomId: room.id, authorId: store.state.self.id, text: '新话题' })
+  const message = postMessage(store.state, { roomId: room.id, authorId: a.id, text: '当前任务' })
+  postMessage(store.state, { roomId: room.id, authorId: a.id, text: '后续消息标记' })
+  const config = { ...decisionConfig, apiKey: 'test-key' }
+  const response = (content) => Response.json({ choices: [{ message: { content } }] })
+  const decision = await judgeDiscussion({ config, room, message, fetchImpl: async (url, init) => {
+    assert.equal(url, 'https://model.example/v1/chat/completions')
+    assert.equal(init.redirect, 'error')
+    assert.equal(init.headers.authorization, 'Bearer test-key')
+    const input = JSON.parse(init.body).messages[1].content
+    assert.match(input, /确认范围[\s\S]*新话题[\s\S]*当前任务/)
+    assert.doesNotMatch(input, /旧话题标记|后续消息标记/)
+    return response('{"notifyOwner":false}')
+  } })
+  assert.equal(decision, false)
+  await assert.rejects(judgeDiscussion({ config, room, message, fetchImpl: async () => response('无需通知房主') }), /invalid_response/)
 })
 
 for (const targetKind of ['local', 'lan', 'human']) {

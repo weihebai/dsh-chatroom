@@ -166,6 +166,26 @@ test('LAN 全链路：加入 → 双向发言 → 派发远程 agent → 回传�
     }, { label: '加入方改的规则落到宿主' })
     assert.equal(hostRules.rules.roundRobin, true)
 
+    const config = { enabled: true, url: 'https://model.example/v1', model: 'decision', apiKey: 'test-model-key' }
+    const hostSettings = await command(host, 'room.update', { roomId: hostRoom.id, rules: { decisionModel: config } })
+    assert.deepEqual(hostSettings.rooms[0].rules.decisionModel, {
+      enabled: true, url: config.url, model: config.model, hasApiKey: true,
+    })
+    const denied = await call(guest.routes, 'command', {
+      action: 'room.update', input: { roomId: guestMirror.id, rules: { decisionModel: { enabled: false } } },
+    })
+    assert.equal(denied.ok, false)
+    assert.equal(denied.error.code, 'decision_model_host_only')
+    const currentHost = await snapshot(host)
+    assert.equal(currentHost.rooms[0].rules.decisionModel.enabled, true)
+    const guestSettings = await command(guest, 'room.update', { roomId: guestMirror.id, rules: { maxAutoRounds: 5 } })
+    const guestRules = guestSettings.rooms.find((room) => room.id === guestMirror.id).rules
+    assert.equal(guestRules.maxAutoRounds, 5)
+    assert.equal(guestRules.decisionModel, undefined)
+    const switched = await command(host, 'room.update', { roomId: hostRoom.id, rules: { decisionModel: { url: 'https://other.example/v1' } } })
+    assert.equal(switched.rooms[0].rules.decisionModel.hasApiKey, false)
+
+
     // ---- 解散仍然只有房主能做：加入方调 room.dissolve 会被拒
     const noDissolve = await call(guest.routes, 'command', {
       action: 'room.dissolve',

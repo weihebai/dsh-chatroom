@@ -70,6 +70,7 @@ const STATUS_BY_CODE = {
   peer_unknown: 403,
   room_not_found: 403,
   code_required: 403,
+  decision_model_host_only: 403,
   too_many_tries: 429,
   too_many_peers: 429,
   too_many_messages: 429,
@@ -162,7 +163,7 @@ function abortOnClose(request, response) {
   }
 }
 
-export function createLanHost({ store, onHumanMessage = () => {}, log = logDefault, machine = hostname(), port } = {}) {
+export function createLanHost({ store, onHumanMessage = () => {}, onRoomClear = () => {}, log = logDefault, machine = hostname(), port } = {}) {
   /** peerId → {id, machine, address, roomId, selfMemberId, since, lastSeen, agents} */
   const peers = new Map()
   /** assignmentId → {id, peerId, roomId, memberId, agentId, memberName, prompt, ...} */
@@ -1136,14 +1137,16 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
       /**
        * 加入方改规则 / 名字 / 主题。
        *
-       * 规则只有一份，始终存在宿主这边：房间里任何一个成员都能改（不再只限房主），
-       * 所以这条端点和房主本机那条 room.update 走同一个 updateRoom，校验也一致。
+       * 普通规则由房间成员共享，决策模型配置由宿主本机管理。
        * 房间只认 peer 绑定的那一间（peer.roomId），无论请求体里写的是哪间都改不到别人屋里。
        */
       const input = await readJson(request)
       const peer = requirePeer(input.peerId)
       const room = getRoom(store.state, peer.roomId)
       if (!room) fail('room_not_found', '这间屋子已经不在了。')
+      if (input.rules?.decisionModel !== undefined) {
+        fail('decision_model_host_only', '请在房主机器上修改决策模型。')
+      }
       store.commit((draft) =>
         updateRoom(draft, {
           roomId: peer.roomId,
@@ -1167,6 +1170,7 @@ export function createLanHost({ store, onHumanMessage = () => {}, log = logDefau
       const room = getRoom(store.state, peer.roomId)
       if (!room) fail('room_not_found', '这间屋子已经不在了。')
       store.commit((draft) => clearMessages(draft, { roomId: peer.roomId }))
+      onRoomClear(peer.roomId)
       wake()
       return { snapshot: viewFor(peer) }
     },

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { newId, newRoomCode } from './state.js'
 import { claimColor, isWhaleColor } from './palette.js'
+import { decisionEndpoint } from './decision.js'
 
 /**
  * 房间状态机：纯函数，全部直接改传进来的 state。
@@ -58,6 +59,7 @@ export const DEFAULT_RULES = {
   maxDepth: 2, // agent 之间接力的最大层数
   maxChars: 1200, // agent 建议回复长度，正文完整保留
   maxAutoRounds: 3, // agent 之间自动讨论最多几轮，到顶就 @ 房主拍板
+  decisionModel: { enabled: false, url: '', apiKey: '', model: '' },
 }
 
 const LIMITS = { name: 60, topic: 400, role: 200, text: 8000, members: 60, messages: 4000 }
@@ -111,7 +113,7 @@ export function createRoom(state, { name, topic, selfName, color } = {}) {
     topic: clean(topic, LIMITS.topic),
     createdAt: new Date().toISOString(),
     ownerId: state.self.id,
-    rules: { ...DEFAULT_RULES },
+    rules: { ...DEFAULT_RULES, decisionModel: { ...DEFAULT_RULES.decisionModel } },
     members: [],
     messages: [],
     nextSeq: 1,
@@ -138,6 +140,23 @@ export function createRoom(state, { name, topic, selfName, color } = {}) {
 
 export function updateRoom(state, { roomId, name, topic, rules } = {}) {
   const room = requireRoom(state, roomId)
+  let decisionModel
+  if (rules?.decisionModel !== undefined) {
+    const patch = rules.decisionModel
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) fail('decision_model_invalid', '决策模型配置无效。')
+    const current = room.rules.decisionModel ?? DEFAULT_RULES.decisionModel
+    const url = patch.url === undefined ? current.url : clean(patch.url, 500)
+    decisionModel = {
+      enabled: patch.enabled === undefined ? current.enabled : patch.enabled === true,
+      url,
+      apiKey: patch.apiKey === undefined ? (url === current.url ? current.apiKey : '') : clean(patch.apiKey, 500),
+      model: patch.model === undefined ? current.model : clean(patch.model, 160),
+    }
+    if (url && !decisionEndpoint(url)) fail('decision_model_url_invalid', '请输入有效的 HTTP 或 HTTPS 模型地址。')
+    if (decisionModel.enabled && (!url || !decisionModel.model)) {
+      fail('decision_model_incomplete', '启用语义决策前，请填写模型地址和模型名称。')
+    }
+  }
   if (name !== undefined) {
     const label = clean(name, LIMITS.name)
     if (!label) fail('room_name_required')
@@ -158,11 +177,14 @@ export function updateRoom(state, { roomId, name, topic, rules } = {}) {
     if (rules.maxSpeakers !== undefined) room.rules.maxSpeakers = clampInt(rules.maxSpeakers, 1, 8, room.rules.maxSpeakers)
     if (rules.maxDepth !== undefined) room.rules.maxDepth = clampInt(rules.maxDepth, 0, 3, room.rules.maxDepth)
     if (rules.maxChars !== undefined) room.rules.maxChars = clampInt(rules.maxChars, 120, 4000, room.rules.maxChars)
-    if (rules.maxAutoRounds !== undefined) {
-      room.rules.maxAutoRounds = clampInt(rules.maxAutoRounds, 1, 10, room.rules.maxAutoRounds)
-    }
+    if (rules.maxAutoRounds !== undefined) room.rules.maxAutoRounds = autoRoundLimit(rules.maxAutoRounds, autoRoundLimit(room.rules.maxAutoRounds))
+    if (decisionModel) room.rules.decisionModel = decisionModel
   }
   return room
+}
+
+export function autoRoundLimit(value, fallback = DEFAULT_RULES.maxAutoRounds) {
+  return clampInt(value ?? fallback, 1, 10, fallback)
 }
 
 function clampInt(value, min, max, fallback) {

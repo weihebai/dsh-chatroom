@@ -1,4 +1,5 @@
-import { botsOf, getMember, getRoom, isExternalMember, isRemoteMember, mentionedBots, postMessage, transcriptOf } from './rooms.js'
+import { autoRoundLimit, botsOf, getMember, getRoom, isExternalMember, isRemoteMember, mentionedBots, postMessage, transcriptOf } from './rooms.js'
+import { judgeDiscussion } from './decision.js'
 
 /**
  * 三条发言规则并行存在 —— 这就是它们的调度器。
@@ -222,7 +223,7 @@ function buildPrompt({ room, bot, at, viewerPeer = null }) {
   return promptFromFacts(facts, { selfKey: viewerPeer })
 }
 
-export function createSpeaker({ store, runner, dispatchRemote = null, gate = null, log = () => {} }) {
+export function createSpeaker({ store, runner, dispatchRemote = null, gate = null, log = () => {}, judge = judgeDiscussion }) {
   const running = new Set()
   const aborts = new Map()
   /** roomId → 这一轮的身份。用来分辨「收尾的是我吗」，避免旧回合把新回合收掉。 */
@@ -246,6 +247,7 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
   const autoRounds = new Map()
   /** roomId → 已经为这一串自动讨论发过「请房主拍板」的提醒（人一说话就清）。 */
   const escalated = new Set()
+  const reviewing = new Map()
 
   /** sessionId → 上一次已经发给模型的固定提示词指纹（成员表等）。只在内存，重启后自然全量发一次。 */
   const promptFingerprints = new Map()
@@ -413,18 +415,27 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
 
   /** 这条回复 @ 了谁，就在层数与预算允许的范围内继续传给谁。 */
   async function relay({ roomId, fresh, depth, budget, spoke, token, trigger, stall }) {
+    if (escalated.has(roomId)) return
     const created = fresh.messages.at(-1)
     const targets = mentionedBots(fresh, created)
     // 接力出去的那一轮，是被「这条刚说出口的回复」@ 起来的：它的 replyTo 就是这条的 seq。
     const createdSeq = Number.isSafeInteger(created?.seq) ? created.seq : null
     if (depth < fresh.rules.maxDepth && budget.left > 0) {
+      if (fresh.rules.decisionModel?.enabled && targets.some((target) => !spoke.has(target.id))) {
+        const notifyOwner = await reviewDecision(fresh, created)
+        if (notifyOwner === null || epochs.get(roomId) !== token) return
+        if (notifyOwner) {
+          escalate(roomId, created, null)
+          return
+        }
+      }
       for (const target of targets) {
         if (budget.left <= 0) {
           if (stall) stall.budget = true
           break
         }
         // 这一轮已经被「停下」了：接力也别再往下传。
-        if (epochs.get(roomId) !== token) break
+        if (epochs.get(roomId) !== token || escalated.has(roomId)) break
         await speakOne({ roomId, botId: target.id, at: 'mention', depth: depth + 1, budget, spoke, token, trigger, stall, triggerSeq: createdSeq })
       }
     } else if (targets.length && stall) {
@@ -655,7 +666,7 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
   /** 这一轮结束了，把排在后面的人消息依次接上。 */
   function drainPending(roomId, spoke = null) {
     for (;;) {
-      if (running.has(roomId)) return
+      if (isBusy(roomId)) return
       const next = takePending(roomId)
       if (!next) return
       try {
@@ -672,11 +683,13 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
     }
   }
 
-  /** 按当前规则决定「这条人消息该谁说话」。没人要说话返回 false。 */
-  function start({ roomId, messageId, skip = null }) {
+  /** 按当前规则决定这条消息该谁说话。有人接手或等待决策时返回 true。 */
+  function start({ roomId, messageId, skip = null, reviewed = false }) {
     const room = roomOrFail(roomId)
     const message = room.messages.find((row) => row.id === messageId)
     if (!message) return false
+    const automatic = message.authorKind === 'bot'
+    if (automatic && escalated.has(roomId)) return false
     const rules = room.rules
     const queue = []
     const push = (member) => {
@@ -690,17 +703,38 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
       if (rules.chairId) push(getMember(room, rules.chairId))
       if (rules.roundRobin) for (const member of botsOf(room)) push(member)
     }
-    if (!queue.length) return false
     const now = Date.now()
     const recent = dispatched.get(roomId) ?? new Map()
     for (const [key, at] of recent) if (now - at > DISPATCH_TTL) recent.delete(key)
     // 本轮已经说过话的人不再派发：agent 在回合里用工具 @ 了 B、自己的回复里又 @ 了 B 时，
     // 同一件事会被答两遍（一次在接力里，一次在收尾的 drain 里）。
     const fresh = queue.filter((member) => !recent.has(message.id + '|' + member.id) && !skip?.has(member.id))
-    if (!fresh.length) {
-      log('duplicate_dispatch_skipped', { roomId, messageId: message.id })
+    if (queue.length && !fresh.length) {
+      log('duplicate_dispatch_skipped', { roomId, messageId })
       return false
     }
+    if (automatic) {
+      const limit = autoRoundLimit(rules.maxAutoRounds)
+      const count = autoRounds.get(roomId) ?? 0
+      if (count >= limit) {
+        escalate(roomId, message, limit)
+        return false
+      }
+      if (fresh.length && !reviewed && rules.decisionModel?.enabled) {
+        void reviewDecision(room, message).then((notifyOwner) => {
+          if (notifyOwner === null) return
+          const current = store.inspect((state) => getRoom(state, roomId))
+          if (current?.messages.some((row) => row.id === messageId)) {
+            if (notifyOwner) escalate(roomId, message, null)
+            else if (start({ roomId, messageId, skip, reviewed: true })) return
+          }
+          drainPending(roomId, skip)
+        }).catch((error) => log('pending_failed', { roomId, error }))
+        return true
+      }
+      if (fresh.length) autoRounds.set(roomId, count + 1)
+    }
+    if (!fresh.length) return false
     for (const member of fresh) recent.set(message.id + '|' + member.id, now)
     dispatched.set(roomId, recent)
     run(roomId, fresh, {
@@ -713,27 +747,20 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
     return true
   }
 
-  /**
-   * 一条人消息进来后，按当前规则决定谁说话。
-   * 不 await：房间面板先看到人那条，agent 的回复随 watch 一帧一帧出现。
-   */
-  /**
-   * 自动讨论到顶还没结论：在屋里 @ 房主（人）请拍板，然后停手。
-   *
-   * 为什么要留这一条而不是静默停住：两个 agent 各说各的、谁也不服谁的时候，
-   * 屋里看起来「还在聊」，实际在原地转圈。人不主动看就永远不知道它卡住了。
-   * 一条明确点名房主的消息，既把人叫来，也给这段讨论一个结束点。
-   */
+  /** 暂停自动讨论，通知房主。同一串讨论只提醒一次。 */
   function escalate(roomId, message, limit) {
+    if (escalated.has(roomId)) return
     const room = roomOrFail(roomId)
     const owner =
       room.members.find((member) => member.id === room.ownerId) ??
       room.members.find((member) => member.kind === 'human') ??
       null
     const who = owner ? '@' + owner.name : '@房主'
-    const text =
-      '（自动讨论已达 ' + limit + ' 轮上限，先停在这里；这只是轮次到了，不代表谁对谁错）' +
-      who + ' 要继续聊，还是按某个方案走，你定。'
+    const reason = limit === null
+      ? '（决策模型判断当前讨论需要房主确认，自动讨论已暂停。）'
+      : `（自动讨论已达 ${limit} 轮上限，先停在这里。）`
+    const text = `${reason}${who} 要继续聊，还是按某个方案走，你定。`
+    escalated.add(roomId)
     store.commit((draft) => {
       const row = getRoom(draft, roomId)
       if (!row) return
@@ -742,31 +769,55 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
       // 否则下一轮模型会把「轮次到顶」当成那个 agent 刚说过的一句，接着往下演。
       postMessage(draft, { roomId, authorId: author, text, status: 'notice' })
     })
-    log('auto_round_escalated', { roomId, limit })
+    log(limit === null ? 'decision_model_escalated' : 'auto_round_escalated', { roomId, limit })
+  }
+
+  function cancelDecision(roomId) {
+    const controller = reviewing.get(roomId)
+    reviewing.delete(roomId)
+    controller?.abort()
+  }
+
+  async function reviewDecision(room, message) {
+    const { id: roomId, rules: { decisionModel: config } } = room
+    const controller = new AbortController()
+    reviewing.set(roomId, controller)
+    const timer = setTimeout(() => controller.abort(), 8000)
+    try {
+      const task = Promise.resolve().then(() => {
+        controller.signal.throwIfAborted()
+        return judge({ config, room, message, signal: controller.signal })
+      })
+      const notifyOwner = await withAbort(task, controller.signal)
+      if (reviewing.get(roomId) !== controller) return null
+      const current = store.inspect((state) => getRoom(state, roomId))
+      return current?.messages.some((row) => row.id === message.id) && current.rules.decisionModel === config && notifyOwner === true
+    } catch {
+      if (reviewing.get(roomId) !== controller) return null
+      log('decision_model_failed', { roomId, timedOut: controller.signal.aborted })
+      return false
+    } finally {
+      clearTimeout(timer)
+      if (reviewing.get(roomId) === controller) reviewing.delete(roomId)
+    }
   }
 
   function afterHumanMessage({ roomId, messageId }) {
     const room = roomOrFail(roomId)
     const message = room.messages.find((row) => row.id === messageId)
-    // 人说话清零自动回合计数；agent 说话才累加，到顶就 @ 房主拍板并停手。
-    if (!message || message.authorKind === 'human') {
+    if (!message) return
+    if (message.authorKind === 'human') {
       autoRounds.delete(roomId)
       escalated.delete(roomId)
-    } else {
-      const limit = Math.max(1, Math.min(10, Number(room.rules.maxAutoRounds) || 3))
-      const count = autoRounds.get(roomId) ?? 0
-      if (count >= limit) {
-        if (!escalated.has(roomId)) {
-          escalated.add(roomId)
-          escalate(roomId, message, limit)
-        } else {
-          log('auto_round_capped', { roomId, count })
-        }
-        return
+      if (reviewing.has(roomId)) {
+        const waiting = pending.get(roomId) ?? []
+        const humanMessages = waiting.filter((id) => room.messages.some((row) => row.id === id && row.authorKind === 'human'))
+        if (humanMessages.length) pending.set(roomId, humanMessages)
+        else pending.delete(roomId)
+        cancelDecision(roomId)
       }
-      autoRounds.set(roomId, count + 1)
     }
-    if (running.has(roomId)) {
+    if (isBusy(roomId)) {
       // 别把用户插进来的话吞掉：攒着，等这一轮跑完再按规则处理。
       queuePending(roomId, messageId)
       return
@@ -779,7 +830,11 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
     const room = roomOrFail(roomId)
     const queue = botsOf(room)
     if (!queue.length) fail('no_agents')
-    // 人手点的：本机的人已经用这个动作表达过意图，不再问一次。
+    // 人手开启的新一轮也重新计算讨论预算。
+    if (!running.has(roomId)) {
+      autoRounds.delete(roomId)
+      escalated.delete(roomId)
+    }
     return run(roomId, queue, { kind: 'round', trigger: { kind: 'local', name: null, machine: null, authorKind: 'human' } })
   }
 
@@ -794,6 +849,7 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
 
   function run(roomId, queue, { kind, trigger = null, triggerSeq = null }) {
     if (running.has(roomId)) fail('room_busy', '这间屋子正在发言，等这一轮结束。')
+    cancelDecision(roomId)
     const cap = Math.max(1, roomOrFail(roomId).rules.maxSpeakers)
     const budget = { left: cap }
     // 这一轮被上限截断了吗：给界面一句能看懂的解释，而不是「突然没人说话了」。
@@ -811,7 +867,7 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
             break
           }
           // 「停下这一轮」是停整轮，不是只停当前这个：epoch 不在了就别再叫下一个人。
-          if (epochs.get(roomId) !== token) break
+          if (epochs.get(roomId) !== token || (trigger?.authorKind === 'bot' && escalated.has(roomId))) break
           await speakOne({
             roomId,
             botId: member.id,
@@ -839,6 +895,7 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
   function stop(roomId) {
     // 用户点了「停下」，那就连攒着的那几句也一起放下 —— 不然一停就立刻又开一轮。
     pending.delete(roomId)
+    cancelDecision(roomId)
     aborts.get(roomId)?.abort()
     settle(roomId)
   }
@@ -854,7 +911,7 @@ export function createSpeaker({ store, runner, dispatchRemote = null, gate = nul
 
   /** 这间屋此刻有没有一轮在跑（房间工具的 ask 靠它决定要不要等）。 */
   function isBusy(roomId) {
-    return running.has(roomId)
+    return running.has(roomId) || reviewing.has(roomId)
   }
 
   /** 这个会话现在是不是正被这间屋的这一轮驱动着。 */

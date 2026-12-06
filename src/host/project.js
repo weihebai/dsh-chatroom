@@ -1,4 +1,4 @@
-import { unreadOf } from './rooms.js'
+import { autoRoundLimit, unreadOf } from './rooms.js'
 import { isWhaleColor } from './palette.js'
 
 /**
@@ -65,6 +65,7 @@ export function projectForPeer(state, peer, extra = {}) {
   view.links = []
   view.bots = []
   for (const row of view.rooms) {
+    delete row.rules.decisionModel
     row.members = row.members.map((member) => {
       if (member.owner === peer?.id || member.owner === 'local') return member
       return { ...member, owner: 'other' }
@@ -92,6 +93,7 @@ export function roomSignature(room, viewerId) {
   const members = room.members
     .map((member) => [member.id, member.name, member.role ?? '', member.color ?? '', member.owner ?? ''].join(':'))
     .join('|')
+  const { decisionModel: _decisionModel, ...sharedRules } = room.rules
   const last = room.messages.at(-1)
   const activity = room.activity
     ? Object.keys(room.activity).sort().join(',') + ':' + (room.activity.streaming?.text?.length ?? 0)
@@ -101,10 +103,20 @@ export function roomSignature(room, viewerId) {
     room.messages.length,
     last ? `${last.seq}:${last.status ?? ''}:${last.text?.length ?? 0}` : '',
     unreadOf(room, viewerId),
-    JSON.stringify(room.rules),
+    JSON.stringify(sharedRules),
     members,
     activity,
   ].join('~')
+}
+
+function projectRules(room) {
+  const { decisionModel, ...rules } = room.rules
+  rules.maxAutoRounds = autoRoundLimit(rules.maxAutoRounds)
+  if (!room.remote && decisionModel) {
+    const { apiKey, enabled, url, model } = decisionModel
+    rules.decisionModel = { enabled, url, model, hasApiKey: Boolean(apiKey) }
+  }
+  return rules
 }
 
 export function project(state, extra = {}) {
@@ -155,7 +167,7 @@ export function project(state, extra = {}) {
       createdAt: room.createdAt,
       ownerId: room.ownerId,
       remote: room.remote ?? null,
-      rules: { ...room.rules },
+      rules: projectRules(room),
       activity: room.activity ?? null,
       nextSeq: room.nextSeq,
       // 镜像房间的未读由宿主按「我们这个 peer」算好随投影带过来，本地不重算：
