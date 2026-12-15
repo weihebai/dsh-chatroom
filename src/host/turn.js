@@ -52,7 +52,10 @@ export function createBotRunner(ctx, { log = () => {} } = {}) {
 
   // 建会话、挂 preset 必须走 root 上下文：走插件自己的 fiber 时 preset 的激活审计
   // 会失败（隔离域不同），会话建出来能用但没有工具。
-  const rootCtx = () => ctx.root ?? ctx
+  // DSH 0.3 / Cordis 4 removed ctx.root (reading it throws in a plugin context).
+  // Plain JS can reach the root context through the shared symbol.
+  const ROOT = Symbol.for('cordis.root')
+  const rootCtx = () => ctx[ROOT] ?? ctx
 
   function requireService(key) {
     const root = rootCtx()
@@ -83,7 +86,7 @@ export function createBotRunner(ctx, { log = () => {} } = {}) {
     if (!directory) return
     let registry
     try {
-      registry = (ctx.root ?? ctx).get?.('workspaceRegistry')
+      registry = rootCtx().get?.('workspaceRegistry')
     } catch (error) {
       log('workspace_registry_unavailable', error)
       return
